@@ -1,0 +1,40 @@
+> Task :app:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :tools:jlib:compileJava UP-TO-DATE
+> Task :app:processResources NO-SOURCE
+> Task :app:processTestResources NO-SOURCE
+> Task :tools:jlib:processResources NO-SOURCE
+> Task :tools:jlib:classes UP-TO-DATE
+> Task :tools:jlib:jar UP-TO-DATE
+> Task :tools:jlib:compileTestJava UP-TO-DATE
+> Task :tools:jlib:processTestResources NO-SOURCE
+> Task :tools:jlib:testClasses UP-TO-DATE
+> Task :tools:jlib:test UP-TO-DATE
+> Task :app:compileKotlin
+> Task :app:compileJava NO-SOURCE
+> Task :app:classes UP-TO-DATE
+> Task :app:jar
+> Task :app:compileTestKotlin
+> Task :app:compileTestJava NO-SOURCE
+> Task :app:testClasses UP-TO-DATE
+
+> Task :app:test FAILED
+
+FailTest > adds up FAILED
+    java.lang.AssertionError at FailTest.kt:2
+
+FailTest > boom FAILED
+    java.lang.IllegalStateException at FailTest.kt:3
+8 actionable tasks: 4 executed, 4 up-to-date
+
+3 tests completed, 2 failed
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':app:test'.
+> There were failing tests. See the report at: file://@ROOT@/app/build/reports/tests/test/index.html
+
+* Try:
+> Run with --scan to get full insights from a Build Scan (powered by Develocity).
+
+BUILD FAILED in 1s

@@ -1,0 +1,9 @@
+oops
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':app:run'.
+> Process 'command '/jdk/bin/java'' finished with non-zero exit value 3
+
+BUILD FAILED in 1s

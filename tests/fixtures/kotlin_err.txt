@@ -1,0 +1,32 @@
+> Task :app:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :tools:jlib:compileJava UP-TO-DATE
+> Task :app:processResources NO-SOURCE
+> Task :tools:jlib:processResources NO-SOURCE
+> Task :tools:jlib:classes UP-TO-DATE
+> Task :tools:jlib:jar UP-TO-DATE
+> Task :tools:jlib:assemble UP-TO-DATE
+
+> Task :app:compileKotlin FAILED
+e: file://@ROOT@/app/src/main/kotlin/Broken.kt:3:5 Unresolved reference 'foo'.
+e: file://@ROOT@/app/src/main/kotlin/Broken.kt:4:16 Initializer type mismatch: expected 'Int', actual 'String'.
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':app:compileKotlin' (registered by plugin 'org.jetbrains.kotlin.jvm').
+> A failure occurred while executing org.jetbrains.kotlin.compilerRunner.btapi.BuildToolsApiCompilationWork
+   > Kotlin compiler: UNRESOLVED_REFERENCE
+       Kotlin compiler error
+         Unresolved reference 'foo'.
+         Location: @ROOT@/app/src/main/kotlin/Broken.kt:3
+
+* Try:
+> Run with --stacktrace option to get the stack trace.
+> Run with --info or --debug option to get more log output.
+> Run with --scan to get full insights from a Build Scan (powered by Develocity).
+> Get more help at https://help.gradle.org.
+
+BUILD FAILED in 870ms
+
+[Incubating] Problems report is available at: file://@ROOT@/build/reports/problems/problems-report.html
+3 actionable tasks: 1 executed, 2 up-to-date

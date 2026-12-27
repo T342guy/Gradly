@@ -1,0 +1,15 @@
+> Task :app:bad FAILED
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':app:bad'.
+> the disk is on fire
+   > and so is the printer
+
+* Try:
+> Buy a new disk.
+> Run with --stacktrace option to get the stack trace.
+> Get more help at https://help.gradle.org.
+
+BUILD FAILED in 1s

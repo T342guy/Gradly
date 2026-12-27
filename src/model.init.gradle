@@ -1,0 +1,34 @@
+// Written by gradly. Describes a build as JSON: its projects, their plugins
+// and their task names. It changes nothing in the build.
+import groovy.json.JsonOutput
+import org.gradle.api.plugins.JavaPluginExtension
+
+def out = System.getenv('GRADLY_MODEL_OUT')
+if (out && gradle.parent == null) {
+    def known = [
+        'com.android.application', 'com.android.library',
+        'org.jetbrains.kotlin.multiplatform', 'com.android.kotlin.multiplatform.library',
+        'application', 'java',
+    ]
+    gradle.projectsEvaluated { build ->
+        def projects = build.rootProject.allprojects.collect { p ->
+            [
+                path     : p.path,
+                name     : p.name,
+                dir      : p.projectDir.absolutePath,
+                buildFile: p.buildFile.absolutePath,
+                buildDir : p.layout.buildDirectory.get().asFile.absolutePath,
+                java     : p.extensions.findByType(JavaPluginExtension)?.toolchain?.languageVersion?.orNull?.asInt(),
+                plugins  : known.findAll { p.pluginManager.hasPlugin(it) },
+                tasks    : p.tasks.names.toList(),
+            ]
+        }
+        new File(out).setText(JsonOutput.toJson([
+            gradle  : build.gradleVersion,
+            java    : System.getProperty('java.version'),
+            javaHome: System.getProperty('java.home'),
+            included: build.includedBuilds.collect { it.projectDir.absolutePath },
+            projects: projects,
+        ]), 'UTF-8')
+    }
+}
