@@ -1,5 +1,7 @@
 # gradly
 
+> Gradly making gradle pretty!
+
 A cargo-style command line for Gradle. It works in any Gradle project, with no setup.
 
 | With gradlew | With gradly |
