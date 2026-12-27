@@ -1,6 +1,6 @@
-# gradly
+# Gradly
 
-> Gradly making gradle pretty!
+<img width="1280" height="320" alt="gradly-banner-wash" src="https://github.com/user-attachments/assets/2469f35b-8fd9-4488-bbe2-930ac2792ecd" />
 
 A cargo-style command line for Gradle. It works in any Gradle project, with no setup.
 
