@@ -7,11 +7,11 @@ use crate::android;
 use crate::cli::parse_step;
 use crate::error::Result;
 use crate::gradle::on_path;
-use crate::locate::Location;
-use crate::model::Model;
+use crate::locate::{Location, wrapper_dir};
+use crate::model::{Model, gradle_home};
 use crate::output::ui::{self, BAD, GOOD, WARN};
 use crate::parts::Parts;
-use crate::plan::plan;
+use crate::plan::{check_default, plan};
 
 #[derive(Default)]
 pub struct Doctor {
@@ -38,10 +38,17 @@ impl Doctor {
     pub fn before(&mut self, location: &Location) {
         let root = &location.root;
         self.good("Build", &root.display().to_string());
-        let version = wrapper_version(root);
+        let wrapper = wrapper_dir(root);
+        let version = wrapper.and_then(wrapper_version);
         match &version {
-            Some(version) => self.good("Wrapper", &format!("Gradle {version}")),
-            None if root.join("gradlew").is_file() => self.bad(
+            Some(version) if wrapper == Some(root) => {
+                self.good("Wrapper", &format!("Gradle {version}"));
+            }
+            Some(version) => {
+                let dir = wrapper.unwrap_or(root).display();
+                self.good("Wrapper", &format!("Gradle {version}, from {dir}"));
+            }
+            None if wrapper.is_some() => self.bad(
                 "Wrapper",
                 "gradle/wrapper/gradle-wrapper.properties is missing or names no version",
                 "run `gradle wrapper` with an installed Gradle to make it again",
@@ -52,7 +59,9 @@ impl Doctor {
                 "run `gradle wrapper` once, so everyone builds with the same version",
             ),
         }
-        if version.is_some() && !root.join("gradle/wrapper/gradle-wrapper.jar").is_file() {
+        if version.is_some()
+            && wrapper.is_some_and(|dir| !dir.join("gradle/wrapper/gradle-wrapper.jar").is_file())
+        {
             self.bad(
                 "Wrapper",
                 "gradle/wrapper/gradle-wrapper.jar is missing",
@@ -60,32 +69,76 @@ impl Doctor {
             );
         }
 
-        match java() {
-            None => self.bad(
-                "Java",
-                "none found in JAVA_HOME or on the PATH, and Gradle needs one to start",
-                "install a JDK, version 17 or newer",
-            ),
-            Some((path, None)) => self.bad(
-                "Java",
-                &format!("{} does not run", path.display()),
-                "set JAVA_HOME to a JDK, or unset it to use the one on the PATH",
-            ),
-            Some((path, Some(java))) => {
-                let modern = version
-                    .as_deref()
-                    .and_then(major)
-                    .is_some_and(|gradle| gradle >= 9);
-                if modern && java < 17 {
-                    self.bad(
+        self.java(root, version.as_deref().and_then(numbers));
+    }
+
+    /// The Java that starts gradlew, and the one that then runs the build: the
+    /// build can ask for another.
+    fn java(&mut self, root: &Path, gradle: Option<(u32, u32)>) {
+        let (path, java) = match java() {
+            None => {
+                return self.bad(
+                    "Java",
+                    "none found in JAVA_HOME or on the PATH, and Gradle needs one to start",
+                    "install a JDK, version 17 or newer",
+                );
+            }
+            Some((path, None)) => {
+                return self.bad(
+                    "Java",
+                    &format!("{} does not run", path.display()),
+                    "set JAVA_HOME to a JDK, or unset it to use the one on the PATH",
+                );
+            }
+            Some((path, Some(java))) => (path.display().to_string(), java),
+        };
+        match java_of_the_build(root) {
+            None => self.java_version(java, &format!("at {path}"), gradle),
+            Some(Asked::Version(asked)) => {
+                self.good("Java", &format!("{java}, at {path}, starts gradlew"));
+                let about = format!("asked for in {DAEMON_JVM}, runs the build");
+                self.java_version(asked, &about, gradle);
+            }
+            Some(Asked::Home(home)) => {
+                self.good("Java", &format!("{java}, at {path}, starts gradlew"));
+                let home_java = home.join("bin/java");
+                let home = home.display();
+                match java_version(&home_java) {
+                    Some(asked) => {
+                        let about = format!("at {home} (org.gradle.java.home), runs the build");
+                        self.java_version(asked, &about, gradle);
+                    }
+                    None => self.bad(
                         "Java",
-                        &format!("{java}, at {}", path.display()),
-                        "Gradle 9 needs Java 17 or newer to start",
-                    );
-                } else {
-                    self.good("Java", &format!("{java}, at {}", path.display()));
+                        &format!("org.gradle.java.home is {home}, and there is none that runs"),
+                        "correct it in gradle.properties, here or in ~/.gradle",
+                    ),
                 }
             }
+        }
+    }
+
+    /// Whether this Java can run this Gradle.
+    fn java_version(&mut self, java: u32, about: &str, gradle: Option<(u32, u32)>) {
+        let text = format!("{java}, {about}");
+        let Some(gradle) = gradle else {
+            return self.good("Java", &text);
+        };
+        let name = format!("Gradle {}.{}", gradle.0, gradle.1);
+        if gradle.0 >= 9 && java < 17 {
+            self.bad("Java", &text, "Gradle 9 needs Java 17 or newer to run");
+        } else if let Some((major, minor)) = too_new(java, gradle) {
+            let newest = newest_java(gradle);
+            self.bad(
+                "Java",
+                &format!("{text}: too new for {name}, which runs on Java {newest} at most"),
+                &format!(
+                    "set JAVA_HOME to Java {newest} or older, or ask for Gradle {major}.{minor} \
+                     or newer in gradle/wrapper/gradle-wrapper.properties"
+                ),
+            );
+        } else {
+            self.good("Java", &text);
         }
     }
 
@@ -186,7 +239,7 @@ impl Doctor {
         if !location.has_config {
             self.good(
                 "Config",
-                "none, and none is needed (`gradly init` makes one)",
+                "none, and none is needed (`gradly setup` makes one)",
             );
             return;
         }
@@ -205,15 +258,21 @@ impl Doctor {
                 wrong(format!("[parts] {name}"), e);
             }
         }
-        let run = config.defaults.run.iter();
+        let run = config.defaults.run.iter().map(|name| ("run", name));
         let lists = ["build", "test", "check", "clean"]
             .into_iter()
-            .filter_map(|command| config.defaults.parts(command))
-            .flatten();
-        for name in run.chain(lists) {
-            if let Err(e) = parts.find(name) {
-                wrong("[defaults]".into(), e);
+            .filter_map(|command| Some((command, config.defaults.parts(command)?)))
+            .flat_map(|(command, names)| names.iter().map(move |name| (command, name)));
+        for (command, name) in run.chain(lists) {
+            if let Err(e) = check_default(command, name, parts) {
+                wrong(format!("[defaults] {command}"), e);
             }
+        }
+        if let Some(variant) = &config.defaults.variant
+            && !parts.all().iter().any(|p| p.has_variant(variant))
+        {
+            let error = crate::error::Error::new(format!("no part has the variant `{variant}`"));
+            wrong("[defaults] variant".into(), error);
         }
         for (name, command) in &config.commands {
             // Working it out finds every wrong name in it.
@@ -229,7 +288,8 @@ impl Doctor {
                     .flatten();
                 if let Some((project, short)) = full {
                     let project = if project.is_empty() { ":" } else { project };
-                    if !parts.model.project(project).is_some_and(|p| p.has(short)) {
+                    let project = parts.model.project(project);
+                    if !project.is_some_and(|p| p.accepts(short)) {
                         wrong(
                             format!("[commands.{name}]"),
                             crate::error::Error::new(format!("no task `{task}` in this build")),
@@ -264,6 +324,73 @@ impl Doctor {
     }
 }
 
+/// The first Gradle that runs on each Java, from
+/// <https://docs.gradle.org/current/userguide/compatibility.html>. A Java that is
+/// newer than this list may work or not: gradly says nothing about it.
+const FIRST_GRADLE: [(u32, (u32, u32)); 11] = [
+    (17, (7, 3)),
+    (18, (7, 5)),
+    (19, (7, 6)),
+    (20, (8, 3)),
+    (21, (8, 5)),
+    (22, (8, 8)),
+    (23, (8, 10)),
+    (24, (8, 14)),
+    (25, (9, 1)),
+    (26, (9, 4)),
+    (27, (9, 8)),
+];
+
+/// The Gradle this Java needs, if this one is older.
+fn too_new(java: u32, gradle: (u32, u32)) -> Option<(u32, u32)> {
+    let (_, needed) = FIRST_GRADLE.into_iter().find(|(known, _)| *known == java)?;
+    (gradle < needed).then_some(needed)
+}
+
+fn newest_java(gradle: (u32, u32)) -> u32 {
+    FIRST_GRADLE
+        .into_iter()
+        .rfind(|(_, first)| *first <= gradle)
+        .map_or(16, |(java, _)| java)
+}
+
+const DAEMON_JVM: &str = "gradle/gradle-daemon-jvm.properties";
+
+/// The Java a build asks for, whichever one started gradlew.
+#[derive(Debug, PartialEq, Eq)]
+enum Asked {
+    Version(u32),
+    Home(PathBuf),
+}
+
+fn java_of_the_build(root: &Path) -> Option<Asked> {
+    if let Some(version) = property(&root.join(DAEMON_JVM), "toolchainVersion") {
+        return Some(Asked::Version(version.parse().ok()?));
+    }
+    // The user's own settings win over the build's.
+    let own = gradle_home().map(|home| home.join("gradle.properties"));
+    own.into_iter()
+        .chain([root.join("gradle.properties")])
+        .find_map(|file| property(&file, "org.gradle.java.home"))
+        .map(|home| Asked::Home(home.into()))
+}
+
+/// A value in a properties file.
+fn property(file: &Path, name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let value = text.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix(name)?.trim_start();
+        rest.strip_prefix(['=', ':'])
+    })?;
+    // `C\:\\jdk` is `C:\jdk`.
+    let mut out = String::new();
+    let mut chars = value.trim().chars();
+    while let Some(c) = chars.next() {
+        out.push(if c == '\\' { chars.next()? } else { c });
+    }
+    Some(out)
+}
+
 /// `9.9.4` from `.../gradle-9.9.4-bin.zip`.
 fn wrapper_version(root: &Path) -> Option<String> {
     let text =
@@ -286,15 +413,24 @@ fn java() -> Option<(PathBuf, Option<u32>)> {
         Some(home) => PathBuf::from(home).join("bin/java"),
         None => on_path("java")?,
     };
-    let version = Command::new(&path)
-        .arg("-version")
-        .output()
-        .ok()
-        .and_then(|output| {
-            let text = String::from_utf8_lossy(&output.stderr).into_owned();
-            major(text.split('"').nth(1)?)
-        });
+    let version = java_version(&path);
     Some((path, version))
+}
+
+fn java_version(java: &Path) -> Option<u32> {
+    let output = Command::new(java).arg("-version").output().ok()?;
+    let text = String::from_utf8_lossy(&output.stderr).into_owned();
+    major(text.split('"').nth(1)?)
+}
+
+/// `8.10.2` is 8 and 10, and so is `8.10-rc-1`.
+fn numbers(version: &str) -> Option<(u32, u32)> {
+    let mut numbers = version.split(|c: char| !c.is_ascii_digit());
+    let major = numbers.next()?.parse().ok()?;
+    Some((
+        major,
+        numbers.next().and_then(|n| n.parse().ok()).unwrap_or(0),
+    ))
 }
 
 /// `25.0.5` is 25, and `1.8.0_402` is 8.
@@ -316,8 +452,9 @@ fn installed(version: u32) -> bool {
         "C:/Program Files/Java".into(),
         "C:/Program Files/Eclipse Adoptium".into(),
     ];
+    places.extend(gradle_home().map(|home| home.join("jdks")));
     if let Some(home) = std::env::home_dir() {
-        for place in [".gradle/jdks", ".sdkman/candidates/java", ".jdks"] {
+        for place in [".sdkman/candidates/java", ".jdks"] {
             places.push(home.join(place));
         }
     }
@@ -345,6 +482,35 @@ mod tests {
         assert_eq!(major("1.8.0_402"), Some(8));
         assert_eq!(major("9.9.4"), Some(9));
         assert_eq!(major("nope"), None);
+    }
+
+    #[test]
+    fn knows_which_java_is_too_new() {
+        let gradle = |version| numbers(version).unwrap();
+        assert_eq!(gradle("8.10.2"), (8, 10));
+        assert_eq!(gradle("10-rc-1"), (10, 0));
+        assert_eq!(too_new(25, gradle("8.10.2")), Some((9, 1)));
+        assert_eq!(newest_java(gradle("8.10.2")), 23);
+        assert_eq!(newest_java(gradle("7.0")), 16);
+        assert_eq!(too_new(25, gradle("9.1.0")), None);
+        // 8.10 is newer than 8.9.
+        assert_eq!(too_new(23, gradle("8.9")), Some((8, 10)));
+        assert_eq!(too_new(23, gradle("8.10")), None);
+        // Nobody knows yet.
+        assert_eq!(too_new(40, gradle("9.9")), None);
+    }
+
+    #[test]
+    fn reads_which_java_a_build_asks_for() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("gradle")).unwrap();
+        let file = dir.path().join(DAEMON_JVM);
+        std::fs::write(&file, "#This file is generated\ntoolchainVersion=21\n").unwrap();
+        assert_eq!(java_of_the_build(dir.path()), Some(Asked::Version(21)));
+        let file = dir.path().join("gradle.properties");
+        std::fs::write(&file, "a=b\norg.gradle.java.home = C\\:\\\\jdk\n").unwrap();
+        let home = property(&file, "org.gradle.java.home");
+        assert_eq!(home.as_deref(), Some("C:\\jdk"));
     }
 
     #[test]

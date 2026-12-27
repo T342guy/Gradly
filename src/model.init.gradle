@@ -2,6 +2,7 @@
 // and their task names. It changes nothing in the build.
 import groovy.json.JsonOutput
 import org.gradle.api.plugins.JavaPluginExtension
+import org.gradle.api.tasks.testing.AbstractTestTask
 
 def out = System.getenv('GRADLY_MODEL_OUT')
 if (out && gradle.parent == null) {
@@ -10,6 +11,18 @@ if (out && gradle.parent == null) {
         'org.jetbrains.kotlin.multiplatform', 'com.android.kotlin.multiplatform.library',
         'application', 'java',
     ]
+    // Every multiplatform part has a `jvmRun`, libraries too. It only starts
+    // something if a main class is set.
+    def starts = { p, name ->
+        if (!name.endsWith('Run') || !p.pluginManager.hasPlugin('org.jetbrains.kotlin.multiplatform')) {
+            return true
+        }
+        try {
+            return p.tasks.named(name).get().mainClass.present
+        } catch (Exception ignored) {
+            return false
+        }
+    }
     gradle.projectsEvaluated { build ->
         def projects = build.rootProject.allprojects.collect { p ->
             [
@@ -21,6 +34,9 @@ if (out && gradle.parent == null) {
                 java     : p.extensions.findByType(JavaPluginExtension)?.toolchain?.languageVersion?.orNull?.asInt(),
                 plugins  : known.findAll { p.pluginManager.hasPlugin(it) },
                 tasks    : p.tasks.names.toList(),
+                // The names are known without creating the tasks.
+                runs     : p.tasks.withType(JavaExec).names.findAll { starts(p, it) },
+                tests    : p.tasks.withType(AbstractTestTask).names.toList(),
             ]
         }
         new File(out).setText(JsonOutput.toJson([

@@ -1,20 +1,64 @@
 //! What Tab offers. It has to be instant, so it never starts Gradle.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use clap::CommandFactory;
 
-use crate::cli::{Cli, Shell};
+use crate::cli::{Cli, Shell, command_at};
 use crate::locate::{Location, locate};
-use crate::model::Cache;
+use crate::model::{Cache, Model, uncapitalize};
+use crate::output::ui::outln;
 use crate::parts::Parts;
+
+/// The file a shell reads when it starts, and the line in it that turns on Tab
+/// completion.
+pub struct Startup {
+    pub file: PathBuf,
+    pub line: &'static str,
+}
+
+impl Startup {
+    /// For the user's own shell, if gradly knows it.
+    pub fn find() -> Option<Self> {
+        let shell = PathBuf::from(std::env::var_os("SHELL")?);
+        let home = std::env::home_dir()?;
+        let folder = |name: &str| {
+            let dir = std::env::var_os(name).map(PathBuf::from);
+            dir.filter(|dir| dir.is_absolute())
+        };
+        let (file, line) = match shell.file_name()?.to_str()? {
+            "bash" => (home.join(".bashrc"), r#"eval "$(gradly completions bash)""#),
+            "zsh" => (
+                folder("ZDOTDIR").unwrap_or(home).join(".zshrc"),
+                "source <(gradly completions zsh)",
+            ),
+            "fish" => (
+                folder("XDG_CONFIG_HOME")
+                    .unwrap_or_else(|| home.join(".config"))
+                    .join("fish/config.fish"),
+                "gradly completions fish | source",
+            ),
+            _ => return None,
+        };
+        Some(Self { file, line })
+    }
+}
 
 pub fn script(shell: Shell) -> &'static str {
     match shell {
         Shell::Bash => {
             r#"_gradly() {
+    # Not COMP_WORDS: bash splits `server:run` into three words there.
+    local line=${COMP_LINE:0:COMP_POINT} words current
+    read -ra words <<< "$line"
+    [[ $line == *[[:space:]] ]] && words+=("")
+    current=${words[${#words[@]}-1]}
     local IFS=$'\n'
-    COMPREPLY=($(gradly __complete "${COMP_WORDS[@]:1:COMP_CWORD}" 2>/dev/null | cut -f1))
+    COMPREPLY=($(gradly __complete "${words[@]:1}" 2>/dev/null | cut -f1))
+    # What is before the last `:` is on the line already, as far as bash knows.
+    if [[ $current == *:* && $COMP_WORDBREAKS == *:* ]]; then
+        COMPREPLY=("${COMPREPLY[@]#"${current%"${current##*:}"}"}")
+    fi
 }
 complete -o default -F _gradly gradly
 "#
@@ -52,9 +96,9 @@ pub fn print(words: &[String], cwd: &Path) {
     for (value, about) in offers(before, current, cwd) {
         if value.starts_with(current) {
             if about.is_empty() {
-                println!("{value}");
+                outln!("{value}");
             } else {
-                println!("{value}\t{about}");
+                outln!("{value}\t{about}");
             }
         }
     }
@@ -67,25 +111,139 @@ fn offers(before: &[String], current: &str, cwd: &Path) -> Vec<Offer> {
     if before.iter().any(|w| w == "--") {
         return Vec::new();
     }
-    let mut words = before.iter().filter(|w| !w.starts_with('-'));
-    let mut command = words.next().map(String::as_str);
+    let mut rest = after_command(before);
+    let mut command = rest.map(|(command, _)| command);
     let watching = command == Some("watch");
     if watching {
-        command = words.next().map(String::as_str);
+        rest = rest.and_then(|(_, words)| after_command(words));
+        command = rest.map(|(command, _)| command);
     }
+    let words = rest.map_or(&[] as &[String], |(_, words)| words);
 
     if current.starts_with('-') {
         return flags(command);
     }
     let location = locate(cwd).ok();
+    match before.last().map(String::as_str) {
+        Some("--variant") => return build(location.as_ref(), cwd, variant_names),
+        Some("--device" | "-d" | "-P") => return Vec::new(),
+        _ => {}
+    }
     match command {
-        None => commands(location.as_ref(), watching),
+        None => {
+            let mut offers = commands(location.as_ref(), watching);
+            // A build has hundreds of tasks, so not before a letter is typed.
+            if !current.is_empty() {
+                let tasks = build(location.as_ref(), cwd, |parts| tasks(parts, current));
+                offers.extend(tasks);
+            }
+            offers
+        }
         Some("completions") => ["bash", "zsh", "fish"]
             .map(|s| (s.to_owned(), String::new()))
             .to_vec(),
-        Some("parts" | "init" | "doctor" | "log" | "gradle") => Vec::new(),
+        Some("parts" | "setup" | "init" | "doctor" | "log" | "gradle" | "help") => Vec::new(),
+        Some("run" | "r") => {
+            // It takes one part.
+            if words.iter().any(|word| !word.starts_with('-')) {
+                return Vec::new();
+            }
+            let programs = build(location.as_ref(), cwd, |parts| programs(parts, current));
+            match location {
+                Some(location) if programs.is_empty() => part_names(&location, cwd),
+                _ => programs,
+            }
+        }
         Some(_) => location.map(|l| part_names(&l, cwd)).unwrap_or_default(),
     }
+}
+
+/// The command in a line, and the words after it.
+fn after_command(words: &[String]) -> Option<(&str, &[String])> {
+    let at = command_at(words)?;
+    Some((&words[at], &words[at + 1..]))
+}
+
+/// Looks something up in what Gradle said last, or offers nothing.
+fn build(
+    location: Option<&Location>,
+    cwd: &Path,
+    look: impl Fn(&Parts) -> Vec<Offer>,
+) -> Vec<Offer> {
+    let known = location.and_then(|location| Some((location, stale(location)?)));
+    let Some((location, model)) = known else {
+        return Vec::new();
+    };
+    look(&Parts {
+        model: &model,
+        config: &location.config,
+        cwd,
+    })
+}
+
+fn stale(location: &Location) -> Option<Model> {
+    Cache::for_build(&location.root).ok()?.stale()
+}
+
+/// Gradle's tasks: `installDist`, or `server:installDist` once there is a `:`.
+fn tasks(parts: &Parts, current: &str) -> Vec<Offer> {
+    let mut names: Vec<String> = Vec::new();
+    for project in &parts.model.projects {
+        if !current.contains(':') {
+            names.extend(project.tasks.iter().cloned());
+            continue;
+        }
+        let label = parts.label(project);
+        let prefix = if current.starts_with(':') || label == ":" {
+            project.task("")
+        } else {
+            format!("{label}:")
+        };
+        if current.starts_with(&prefix) {
+            names.extend(project.tasks.iter().map(|task| format!("{prefix}{task}")));
+        }
+    }
+    names.sort();
+    names.dedup();
+    names.retain(|name| {
+        let hidden = |command: &str| command == name;
+        !crate::config::CHANGEABLE.into_iter().any(hidden)
+            && !crate::config::RESERVED.into_iter().any(hidden)
+            && !parts.config.commands.contains_key(name)
+    });
+    let about = |name| (name, "Gradle task".to_owned());
+    names.into_iter().map(about).collect()
+}
+
+/// What `run` can start.
+fn programs(parts: &Parts, current: &str) -> Vec<Offer> {
+    let mut offers = Vec::new();
+    for part in parts.all().into_iter().filter(|p| p.can_run()) {
+        offers.push((parts.label(part), part.kind().describe().to_owned()));
+    }
+    if current.contains(':') {
+        for part in parts.all() {
+            let label = parts.label(part);
+            let named = part.runs.iter().map(|task| format!("{label}:{task}"));
+            offers.extend(named.map(|name| (name, "program".to_owned())));
+        }
+    }
+    offers
+}
+
+fn variant_names(parts: &Parts) -> Vec<Offer> {
+    let all = parts.all();
+    let mut names: Vec<String> = all
+        .iter()
+        .flat_map(|part| part.variants())
+        .map(uncapitalize)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+        .into_iter()
+        .map(|name| (name, String::new()))
+        .collect()
 }
 
 fn flags(command: Option<&str>) -> Vec<Offer> {
@@ -120,10 +278,7 @@ fn commands(location: Option<&Location>, watching: bool) -> Vec<Offer> {
 }
 
 fn part_names(location: &Location, cwd: &Path) -> Vec<Offer> {
-    let cached = Cache::for_build(&location.root)
-        .ok()
-        .and_then(|c| c.stale());
-    let Some(model) = cached else {
+    let Some(model) = stale(location) else {
         let names = included(&location.root);
         return names.into_iter().map(|n| (n, String::new())).collect();
     };
@@ -187,6 +342,7 @@ fn read_includes(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::testing::*;
 
     #[test]
     fn reads_parts_from_settings() {
@@ -216,5 +372,37 @@ mod tests {
         assert!(names(&["build"], "--").contains(&"--release".to_owned()));
         assert!(!names(&["test"], "--").contains(&"--release".to_owned()));
         assert!(names(&["run", "x", "--"], "").is_empty());
+        assert!(names(&["-P", "a=1"], "").contains(&"build".to_owned()));
+        assert!(names(&["run"], "--").contains(&"--variant".to_owned()));
+    }
+
+    #[test]
+    fn offers_tasks_programs_and_variants() {
+        let model = model(vec![
+            with_runs(program(":server"), &["runWorker"]),
+            library(":core"),
+            variants(":app", "com.android.application", &["FreeDebug"]),
+        ]);
+        let config = crate::config::Config::default();
+        let parts = Parts {
+            model: &model,
+            config: &config,
+            cwd: Path::new("/"),
+        };
+        let names = |offers: Vec<Offer>| -> Vec<String> {
+            offers.into_iter().map(|(name, _)| name).collect()
+        };
+        let plain = names(tasks(&parts, "ass"));
+        assert!(plain.contains(&"assembleFreeDebug".to_owned()));
+        // `gradly build` is its own command, not Gradle's task.
+        assert!(!plain.contains(&"check".to_owned()));
+        let of_part = names(tasks(&parts, "server:"));
+        assert!(of_part.contains(&"server:runWorker".to_owned()));
+        assert!(!of_part.contains(&"core:classes".to_owned()));
+        assert!(names(tasks(&parts, ":core:")).contains(&":core:classes".to_owned()));
+
+        assert_eq!(names(programs(&parts, "")), ["server", "app"]);
+        assert!(names(programs(&parts, "server:")).contains(&"server:runWorker".to_owned()));
+        assert_eq!(names(variant_names(&parts)), ["freeDebug"]);
     }
 }

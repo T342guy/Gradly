@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 
 pub const MODEL_SCRIPT: &str = include_str!("model.init.gradle");
 pub const RUN_SCRIPT: &str = include_str!("run.init.gradle");
+pub const FILTER_SCRIPT: &str = include_str!("filter.init.gradle");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,6 +37,10 @@ pub struct Project {
     pub java: Option<u32>,
     pub plugins: Vec<String>,
     pub tasks: BTreeSet<String>,
+    /// The tasks that start a program, whatever they are called.
+    pub runs: BTreeSet<String>,
+    /// The tasks that run tests and take a filter.
+    pub tests: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,9 +72,23 @@ impl Kind {
     }
 }
 
-/// Tasks that start a program and take `--args`, the most usual first. Not
-/// `jvmRun`: every multiplatform part has one, libraries too.
-pub const RUN_TASKS: [&str; 4] = ["run", "runClient", "bootRun", "runJvm"];
+/// Tasks that start a program and take `--args`, the most usual first.
+const RUN_TASKS: [&str; 6] = [
+    "run",
+    "runClient",
+    "bootRun",
+    "runJvm",
+    "runIde",
+    "runServer",
+];
+
+/// How a build type ends the name of its variants.
+const DEBUG: &str = "Debug";
+const RELEASE: &str = "Release";
+
+pub fn build_type(release: bool) -> &'static str {
+    if release { RELEASE } else { DEBUG }
+}
 
 impl Project {
     pub fn has(&self, task: &str) -> bool {
@@ -92,9 +111,9 @@ impl Project {
             Kind::AndroidLibrary
         } else if self.has("runClient") {
             Kind::Minecraft
-        } else if self.plugin("org.jetbrains.kotlin.multiplatform") && self.run_task().is_none() {
+        } else if self.plugin("org.jetbrains.kotlin.multiplatform") && self.run_tasks().is_empty() {
             Kind::Multiplatform
-        } else if self.run_task().is_some() {
+        } else if !self.run_tasks().is_empty() {
             Kind::Program
         } else if self.plugin("java") {
             Kind::Library
@@ -111,13 +130,54 @@ impl Project {
         self.plugins.iter().any(|p| p.starts_with("com.android."))
     }
 
-    /// The task that starts this part as a program on this computer.
-    pub fn run_task(&self) -> Option<&'static str> {
-        RUN_TASKS.into_iter().find(|task| self.has(task))
+    /// The tasks that start this part as a program on this computer: the usual
+    /// one, or else every other one with a name that says so. A build may start
+    /// programs for its own work too, and those are not meant here.
+    pub fn run_tasks(&self) -> Vec<&str> {
+        if let Some(usual) = RUN_TASKS.into_iter().find(|task| self.has(task)) {
+            return vec![usual];
+        }
+        self.runs
+            .iter()
+            .map(String::as_str)
+            .filter(|task| task.starts_with("run") || task.ends_with("Run"))
+            .collect()
     }
 
     pub fn can_run(&self) -> bool {
-        self.kind() == Kind::AndroidApp || self.run_task().is_some()
+        self.kind() == Kind::AndroidApp || !self.run_tasks().is_empty()
+    }
+
+    /// Whether Gradle accepts this name: a task, or `clean` and a task, which
+    /// deletes what that task made.
+    pub fn accepts(&self, task: &str) -> bool {
+        self.has(task)
+            || task
+                .strip_prefix("clean")
+                .filter(|rest| rest.starts_with(char::is_uppercase) && self.has("clean"))
+                .is_some_and(|rest| self.has(rest) || self.has(&uncapitalize(rest)))
+    }
+
+    pub fn has_variant(&self, name: &str) -> bool {
+        self.variants().iter().any(|v| {
+            [name.to_owned(), format!("{name}{DEBUG}")]
+                .iter()
+                .any(|name| v.eq_ignore_ascii_case(name))
+        })
+    }
+
+    /// What an Android part can be built as, written as in its task names:
+    /// `Debug` and `Release`, or `FreeDebug` and the like with product flavors.
+    pub fn variants(&self) -> Vec<&str> {
+        if !self.plugin("com.android.application") && !self.plugin("com.android.library") {
+            return Vec::new();
+        }
+        self.tasks
+            .iter()
+            .filter_map(|task| task.strip_prefix("pre")?.strip_suffix("Build"))
+            .filter(|name| !name.is_empty() && !name.ends_with("Test"))
+            .filter(|name| self.has(&format!("assemble{name}")))
+            .collect()
     }
 
     /// `:samples:demo` and `run` make `:samples:demo:run`.
@@ -130,7 +190,27 @@ impl Project {
     }
 }
 
+/// `FreeDebug` is `freeDebug`, the way build files write it.
+pub fn uncapitalize(name: &str) -> String {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 impl Model {
+    /// How to call a task without a part: its bare name if several have it,
+    /// which Gradle runs in all of them.
+    pub fn reference(&self, task: &str) -> Option<String> {
+        let mut with = self.projects.iter().filter(|p| p.accepts(task));
+        let first = with.next()?;
+        Some(match with.next() {
+            None => first.task(task),
+            Some(_) => task.to_owned(),
+        })
+    }
+
     pub fn uses_android(&self) -> bool {
         self.projects.iter().any(Project::uses_android)
     }
@@ -150,12 +230,13 @@ impl Model {
         .iter()
         .map(|name| root.join(name))
         .collect();
-        if let Some(home) = std::env::home_dir() {
-            files.push(home.join(".gradle/gradle.properties"));
+        if let Some(home) = gradle_home() {
+            files.push(home.join("gradle.properties"));
         }
         for project in &self.projects {
             files.push(project.build_file.clone());
             files.push(project.dir.join("gradle.properties"));
+            scripts_beside(&project.dir, &mut files);
         }
         // Version catalogs, the wrapper's version, and shared build scripts.
         build_sources(&root.join("gradle"), &mut files);
@@ -177,6 +258,26 @@ impl Model {
             std::fs::read(&file).ok().hash(&mut hasher);
         }
         hasher.finish()
+    }
+}
+
+/// Where Gradle keeps its own settings and downloads.
+pub fn gradle_home() -> Option<PathBuf> {
+    std::env::var_os("GRADLE_USER_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| Some(std::env::home_dir()?.join(".gradle")))
+}
+
+/// Scripts that a build file may read with `apply from:`.
+fn scripts_beside(dir: &Path, files: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.ends_with(".gradle") || name.ends_with(".gradle.kts") {
+            // `.gradle` alone is Gradle's own folder.
+            files.extend(Some(entry.path()).filter(|path| path.is_file()));
+        }
     }
 }
 
@@ -314,6 +415,7 @@ fn cache_home() -> Option<PathBuf> {
 #[cfg(test)]
 pub mod testing {
     use super::{Model, Project};
+    use std::collections::BTreeSet;
 
     pub fn project(path: &str, plugins: &[&str], tasks: &[&str]) -> Project {
         let name = path.rsplit(':').next().unwrap();
@@ -327,40 +429,59 @@ pub mod testing {
             java: None,
             plugins: plugins.iter().map(|s| (*s).to_owned()).collect(),
             tasks: tasks.iter().map(|s| (*s).to_owned()).collect(),
+            runs: BTreeSet::new(),
+            tests: BTreeSet::new(),
         }
     }
 
+    /// Adds tasks that start programs.
+    pub fn with_runs(mut project: Project, tasks: &[&str]) -> Project {
+        let tasks = || tasks.iter().map(|s| (*s).to_owned());
+        project.tasks.extend(tasks());
+        project.runs.extend(tasks());
+        project
+    }
+
+    /// Adds tasks that run tests.
+    pub fn with_tests(mut project: Project, tasks: &[&str]) -> Project {
+        let tasks = || tasks.iter().map(|s| (*s).to_owned());
+        project.tasks.extend(tasks());
+        project.tests.extend(tasks());
+        project
+    }
+
     pub fn library(path: &str) -> Project {
-        project(
-            path,
-            &["java"],
-            &["assemble", "check", "classes", "clean", "test"],
-        )
+        let tasks = ["assemble", "check", "classes", "clean"];
+        with_tests(project(path, &["java"], &tasks), &["test"])
     }
 
     pub fn program(path: &str) -> Project {
         let mut project = library(path);
         project.plugins.push("application".into());
-        project.tasks.insert("run".into());
-        project
+        with_runs(project, &["run"])
     }
 
     pub fn android(path: &str, plugin: &str) -> Project {
-        let mut project = project(
-            path,
-            &[plugin],
-            &[
-                "assemble",
-                "assembleDebug",
-                "assembleRelease",
-                "check",
-                "clean",
-                "test",
-                "testDebugUnitTest",
-            ],
+        variants(path, plugin, &["Debug", "Release"])
+    }
+
+    /// An Android part with the variants of its product flavors. `test` only
+    /// groups other tasks there.
+    pub fn variants(path: &str, plugin: &str, variants: &[&str]) -> Project {
+        let tasks = ["assemble", "check", "clean", "test", "preBuild"];
+        let mut project = project(path, &[plugin], &tasks);
+        project.tasks.extend(
+            ["assembleDebug", "assembleRelease", "preDebugUnitTestBuild"].map(String::from),
         );
-        if plugin.ends_with("application") {
-            project.tasks.insert("installDebug".into());
+        for variant in variants {
+            project.tasks.insert(format!("pre{variant}Build"));
+            project.tasks.insert(format!("assemble{variant}"));
+            if variant.ends_with("Debug") {
+                project = with_tests(project, &[&format!("test{variant}UnitTest")]);
+                if plugin.ends_with("application") {
+                    project.tasks.insert(format!("install{variant}"));
+                }
+            }
         }
         project
     }
@@ -397,6 +518,68 @@ mod tests {
         let mod_ = project(":", &["java"], &["assemble", "runClient", "runServer"]);
         assert_eq!(mod_.kind(), Kind::Minecraft);
         assert_eq!(mod_.task("runClient"), ":runClient");
+    }
+
+    #[test]
+    fn finds_programs_under_any_name() {
+        let tool = with_runs(library(":tool"), &["generateThings", "runFoo"]);
+        assert_eq!(tool.run_tasks(), ["runFoo"]);
+        assert_eq!(tool.kind(), Kind::Program);
+        // A program the build needs for itself does not make a part a program.
+        let codegen = with_runs(library(":codegen"), &["generateThings"]);
+        assert_eq!(codegen.kind(), Kind::Library);
+        assert!(!codegen.can_run());
+        // The usual task wins over the others.
+        let mod_ = with_runs(
+            library(":"),
+            &["runData", "runServer", "runClient", "runGameTestServer"],
+        );
+        assert_eq!(mod_.run_tasks(), ["runClient"]);
+        let shared = with_runs(
+            project(
+                ":shared",
+                &["org.jetbrains.kotlin.multiplatform"],
+                &["check"],
+            ),
+            &["desktopRun"],
+        );
+        assert_eq!(shared.kind(), Kind::Program);
+    }
+
+    #[test]
+    fn finds_the_variants_of_an_android_part() {
+        let app = "com.android.application";
+        assert_eq!(android(":app", app).variants(), ["Debug", "Release"]);
+        let names = ["FreeDebug", "FreeRelease", "PaidDebug"];
+        assert_eq!(variants(":app", app, &names).variants(), names);
+        assert!(library(":core").variants().is_empty());
+    }
+
+    #[test]
+    fn accepts_clean_and_a_task_as_gradle_does() {
+        let core = library(":core");
+        assert!(core.accepts("cleanTest") && core.accepts("test"));
+        assert!(!core.accepts("cleanNothing") && !core.accepts("cleantest"));
+        let one = model(vec![program(":a"), library(":b")]);
+        assert_eq!(one.reference("run").as_deref(), Some(":a:run"));
+        assert_eq!(one.reference("cleanTest").as_deref(), Some("cleanTest"));
+        assert_eq!(one.reference("nothing"), None);
+    }
+
+    #[test]
+    fn a_script_beside_a_build_file_is_part_of_the_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join(".gradle")).unwrap();
+        let mut one = library(":");
+        one.dir = root.to_owned();
+        one.build_file = root.join("build.gradle");
+        let one = model(vec![one]);
+        let before = one.fingerprint(root);
+        std::fs::write(root.join("notes.txt"), "x").unwrap();
+        assert_eq!(one.fingerprint(root), before);
+        std::fs::write(root.join("versions.gradle"), "x").unwrap();
+        assert_ne!(one.fingerprint(root), before);
     }
 
     #[test]

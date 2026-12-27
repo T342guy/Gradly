@@ -1,0 +1,9 @@
+// Written by gradly. A test filter for several parts at once only has to match
+// something in one of them. gradly itself says so if it matches nothing at all.
+import org.gradle.api.tasks.testing.AbstractTestTask
+
+allprojects {
+    tasks.withType(AbstractTestTask).configureEach {
+        filter.failOnNoMatchingTests = false
+    }
+}

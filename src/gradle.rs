@@ -4,26 +4,44 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use crate::error::{Error, Result};
-use crate::model::{Cache, MODEL_SCRIPT, Model, RUN_SCRIPT};
+use crate::locate::{wrapper_dir, wrapper_name};
+use crate::model::{Cache, FILTER_SCRIPT, MODEL_SCRIPT, Model, RUN_SCRIPT};
 use crate::output::render::{Renderer, Shown};
-use crate::output::ui::{self, BAD, BUSY, DIM};
+use crate::output::ui::{self, BAD, BUSY, DIM, errln};
 use crate::plan::{Call, Env, Goal, Program};
 
 /// 128 + SIGINT, as shells report it.
-const EXIT_CANCELLED: u8 = 130;
+pub const EXIT_CANCELLED: u8 = 130;
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
+static ASKING: AtomicBool = AtomicBool::new(false);
 
 /// Ctrl-C reaches Gradle too, which stops the build. gradly waits for that
 /// instead of leaving first.
 pub fn wait_on_ctrl_c() {
-    let _ = ctrlc::set_handler(|| CANCELLED.store(true, Ordering::Relaxed));
+    let _ = ctrlc::set_handler(|| {
+        if ASKING.load(Ordering::Relaxed) {
+            errln!();
+            std::process::exit(EXIT_CANCELLED.into());
+        }
+        CANCELLED.store(true, Ordering::Relaxed);
+    });
+}
+
+/// From here on Ctrl-C leaves at once: gradly itself is waiting for an answer,
+/// and there is no Gradle to wait for.
+pub fn leave_on_ctrl_c() {
+    ASKING.store(true, Ordering::Relaxed);
+}
+
+pub fn is_cancelled() -> bool {
+    CANCELLED.load(Ordering::Relaxed)
 }
 
 pub struct Gradle<'a> {
@@ -39,19 +57,14 @@ pub struct Gradle<'a> {
 impl Gradle<'_> {
     /// The wrapper, or an installed Gradle for a build without one.
     fn command(&self, args: &[String], env: &Env) -> Result<Command> {
-        let wrapper = self.root.join(if cfg!(windows) {
-            "gradlew.bat"
-        } else {
-            "gradlew"
-        });
-        let mut command = if !wrapper.is_file() {
-            Command::new("gradle")
-        } else if is_executable(&wrapper) {
-            Command::new(wrapper)
-        } else {
-            let mut shell = Command::new("sh");
-            shell.arg(wrapper);
-            shell
+        let mut command = match wrapper_dir(self.root).map(|dir| dir.join(wrapper_name())) {
+            None => Command::new("gradle"),
+            Some(wrapper) if is_executable(&wrapper) => Command::new(wrapper),
+            Some(wrapper) => {
+                let mut shell = Command::new("sh");
+                shell.arg(wrapper);
+                shell
+            }
         };
         command
             .args(args)
@@ -63,7 +76,7 @@ impl Gradle<'_> {
     }
 
     fn cannot_start(&self, error: &std::io::Error) -> Error {
-        if self.root.join("gradlew").is_file() {
+        if wrapper_dir(self.root).is_some() {
             Error::new(format!("could not start gradlew: {error}"))
         } else {
             Error::new("this build has no gradlew, and `gradle` could not be started")
@@ -77,10 +90,13 @@ impl Gradle<'_> {
         for (name, value) in self.env.iter().chain(env) {
             line += &format!("{name}={} ", quote(value));
         }
-        line += if self.root.join("gradlew").is_file() {
-            "./gradlew"
-        } else {
-            "gradle"
+        line += &match wrapper_dir(self.root) {
+            None => "gradle".to_owned(),
+            Some(dir) if dir == self.root => "./gradlew".to_owned(),
+            Some(dir) => {
+                let up = self.root.strip_prefix(dir).unwrap_or(self.root);
+                "../".repeat(up.components().count()) + "gradlew"
+            }
         };
         for arg in args.iter().chain(&self.properties) {
             line += " ";
@@ -93,7 +109,7 @@ impl Gradle<'_> {
         format!("(cd {} && {line})", quote(&root))
     }
 
-    pub fn call_args(&self, call: &Call, watch: bool) -> Vec<String> {
+    pub fn call_args(&self, call: &Call, watch: bool) -> Result<Vec<String>> {
         let mut args = Vec::new();
         if !self.raw {
             args.push("--console=plain".to_owned());
@@ -101,8 +117,12 @@ impl Gradle<'_> {
         if watch {
             args.push("--continuous".to_owned());
         }
+        if call.match_anywhere {
+            let script = self.cache.script("filter.init.gradle", FILTER_SCRIPT)?;
+            args.extend(["-I".to_owned(), script.display().to_string()]);
+        }
         args.extend(call.args.iter().cloned());
-        args
+        Ok(args)
     }
 
     pub fn program_args(&self, program: &Program) -> Result<Vec<String>> {
@@ -116,34 +136,62 @@ impl Gradle<'_> {
         if let Some(quoted) = &program.args {
             args.push(format!("--args={quoted}"));
         }
+        args.extend(program.extra.iter().cloned());
         Ok(args)
     }
 
     /// Runs a call to its end and shows it. Gives Gradle's exit code.
-    pub fn call(
-        &self,
-        args: &[String],
-        env: &Env,
-        goal: Goal,
-        parts: Vec<Shown>,
-        input: bool,
-    ) -> Result<u8> {
+    pub fn call(&self, args: &[String], call: &Call, parts: Vec<Shown>, input: bool) -> Result<u8> {
         if self.raw {
-            return self.unchanged(args, env);
+            return self.unchanged(args, &call.env);
         }
         self.cache.create()?;
         // Not worth stopping a build for.
         let mut log = File::create(self.cache.log()).ok();
 
-        // One pipe for both, so errors stay with the task they belong to.
-        let (reader, writer) = std::io::pipe().map_err(|e| self.cannot_start(&e))?;
-        let mut command = self.command(args, env)?;
-        command
-            .stdout(writer.try_clone().map_err(|e| self.cannot_start(&e))?)
-            .stderr(writer);
+        let mut command = self.command(args, &call.env)?;
         if !input {
             command.stdin(Stdio::null());
         }
+        let mut renderer = Renderer::new(parts, self.cwd.to_owned(), call.goal, is_live())
+            .must_match(call.match_anywhere);
+        let status = self.stream(command, |line| match line {
+            Some(line) => {
+                if let Some(log) = &mut log {
+                    let _ = log.write_all(line);
+                }
+                let line = String::from_utf8_lossy(line);
+                renderer.line(line.trim_end_matches(['\n', '\r']));
+            }
+            None => renderer.tick(),
+        })?;
+        renderer.clear();
+        if is_cancelled() {
+            ui::status(BAD, "Cancelled", "");
+            return Ok(EXIT_CANCELLED);
+        }
+        let fine = renderer.finish(status.success());
+        if !status.success() {
+            log_hint();
+        }
+        Ok(match exit_code(status) {
+            0 if !fine => 1,
+            code => code,
+        })
+    }
+
+    /// Runs a command to its end and hands over each line as it comes, or nothing
+    /// when there was none for a moment.
+    fn stream(
+        &self,
+        mut command: Command,
+        mut each: impl FnMut(Option<&[u8]>),
+    ) -> Result<ExitStatus> {
+        // One pipe for both, so errors stay with the task they belong to.
+        let (reader, writer) = std::io::pipe().map_err(|e| self.cannot_start(&e))?;
+        command
+            .stdout(writer.try_clone().map_err(|e| self.cannot_start(&e))?)
+            .stderr(writer);
         let mut child = command.spawn().map_err(|e| self.cannot_start(&e))?;
         // It holds the writing ends, which must close for the reader to end.
         drop(command);
@@ -161,31 +209,14 @@ impl Gradle<'_> {
             }
         });
 
-        let mut renderer = Renderer::new(parts, self.cwd.to_owned(), goal, is_live());
         loop {
             match lines.recv_timeout(Duration::from_millis(100)) {
-                Ok(line) => {
-                    if let Some(log) = &mut log {
-                        let _ = log.write_all(&line);
-                    }
-                    let line = String::from_utf8_lossy(&line);
-                    renderer.line(line.trim_end_matches(['\n', '\r']));
-                }
-                Err(RecvTimeoutError::Timeout) => renderer.tick(),
+                Ok(line) => each(Some(&line)),
+                Err(RecvTimeoutError::Timeout) => each(None),
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
-        let status = child.wait().map_err(|e| self.cannot_start(&e))?;
-        renderer.clear();
-        if CANCELLED.load(Ordering::Relaxed) {
-            ui::status(BAD, "Cancelled", "");
-            return Ok(EXIT_CANCELLED);
-        }
-        renderer.finish(status.success());
-        if !status.success() {
-            log_hint();
-        }
-        Ok(exit_code(status))
+        child.wait().map_err(|e| self.cannot_start(&e))
     }
 
     /// Gradle's own output, with nothing in between.
@@ -213,8 +244,8 @@ impl Gradle<'_> {
         let stderr = child.stderr.take().expect("it is piped");
         let failure = forward(stderr, &mut std::io::stderr());
         let status = child.wait().map_err(|e| self.cannot_start(&e))?;
-        if CANCELLED.load(Ordering::Relaxed) {
-            anstream::eprintln!();
+        if is_cancelled() {
+            errln!();
             return Ok(EXIT_CANCELLED);
         }
         if let Some(code) = program_exit_code(&failure) {
@@ -222,7 +253,7 @@ impl Gradle<'_> {
             return Ok(u8::try_from(code).unwrap_or(1));
         }
         // Gradle itself failed, so what it said matters.
-        eprint!("{failure}");
+        ui::to_stderr(format_args!("{failure}"));
         Ok(exit_code(status))
     }
 
@@ -231,8 +262,8 @@ impl Gradle<'_> {
         self.cache.create()?;
         let script = self.cache.script("model.init.gradle", MODEL_SCRIPT)?;
         let out = script.with_file_name(format!("model.{}.out", std::process::id()));
+        // Not `-q`: Gradle would not even say that it has to be downloaded.
         let args = [
-            "-q",
             "--console=plain",
             // The script needs the build to be worked out again, every time.
             "--no-configuration-cache",
@@ -246,28 +277,32 @@ impl Gradle<'_> {
 
         let name = self.root.file_name().unwrap_or_default().to_string_lossy();
         ui::status(BUSY, "Reading", &format!("the parts of {name}"));
-        let mut renderer = Renderer::new(Vec::new(), self.cwd.to_owned(), Goal::Task, false);
-        let output = self
-            .command(&args, &env)?
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| self.cannot_start(&e))?;
+        let mut command = self.command(&args, &env)?;
+        command.stdin(Stdio::null());
+        let mut renderer = Renderer::new(Vec::new(), self.cwd.to_owned(), Goal::Model, is_live());
+        let mut text = Vec::new();
+        let status = self.stream(command, |line| match line {
+            Some(line) => {
+                text.extend_from_slice(line);
+                renderer.progress(String::from_utf8_lossy(line).trim_end());
+            }
+            None => renderer.tick(),
+        })?;
+        renderer.clear();
         let json = std::fs::read(&out);
         let _ = std::fs::remove_file(&out);
-        if CANCELLED.load(Ordering::Relaxed) {
+        if is_cancelled() {
             return Err(Error::silent(EXIT_CANCELLED));
         }
-        if !output.status.success() {
+        if !status.success() {
             // The build is broken, and would be for any command.
-            let mut text = output.stdout;
-            text.extend(output.stderr);
             let _ = std::fs::write(self.cache.log(), &text);
             for line in String::from_utf8_lossy(&text).lines() {
                 renderer.line(line);
             }
             renderer.finish(false);
             log_hint();
-            return Err(Error::silent(exit_code(output.status)));
+            return Err(Error::silent(exit_code(status)));
         }
         let json = json.map_err(|_| Error::new("Gradle did not say what is in this build"))?;
         serde_json::from_slice(&json).map_err(|e| {
@@ -279,7 +314,7 @@ impl Gradle<'_> {
 }
 
 fn log_hint() {
-    anstream::eprintln!("  {DIM}`gradly log` shows Gradle's full output{DIM:#}");
+    errln!("  {DIM}`gradly log` shows Gradle's full output{DIM:#}");
 }
 
 /// Whether to draw a line that changes.
@@ -289,11 +324,23 @@ fn is_live() -> bool {
         && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
 }
 
-fn exit_code(status: std::process::ExitStatus) -> u8 {
+fn exit_code(status: ExitStatus) -> u8 {
     match status.code() {
         Some(code) => u8::try_from(code).unwrap_or(1),
-        None => EXIT_CANCELLED,
+        None => killed_by(status).unwrap_or(1),
     }
+}
+
+/// 128 and the signal, as shells report it.
+#[cfg(unix)]
+fn killed_by(status: ExitStatus) -> Option<u8> {
+    use std::os::unix::process::ExitStatusExt;
+    u8::try_from(128 + status.signal()?).ok()
+}
+
+#[cfg(not(unix))]
+fn killed_by(_: ExitStatus) -> Option<u8> {
+    None
 }
 
 #[cfg(unix)]
@@ -458,6 +505,15 @@ mod tests {
             assert_eq!(shown.as_bytes(), pieces.concat());
             assert_eq!(failure, "");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_has_its_own_exit_code() {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(exit_code(ExitStatus::from_raw(9)), 137);
+        assert_eq!(exit_code(ExitStatus::from_raw(2)), EXIT_CANCELLED);
+        assert_eq!(exit_code(ExitStatus::from_raw(3 << 8)), 3);
     }
 
     #[test]

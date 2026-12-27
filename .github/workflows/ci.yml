@@ -1,0 +1,49 @@
+# Checks the formatting, runs clippy and every test on each push and pull request.
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      # The runners come with rustup, but not always with the newest Rust.
+      - name: Update Rust
+        run: rustup update stable && rustup default stable && rustup component add clippy rustfmt
+
+      - name: Formatting
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      # The tests use a stand-in for gradlew, so they need no Java and no Gradle.
+      - name: Test
+        run: cargo test --locked
+
+  # The stand-in for gradlew is a shell script, so Windows only checks that all of it compiles.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Update Rust
+        run: rustup update stable && rustup default stable
+
+      - name: Check
+        run: cargo check --all-targets --locked

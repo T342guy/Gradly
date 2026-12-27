@@ -1,8 +1,9 @@
 // Written by gradly. Connects the keyboard to the program that `run` starts;
 // Gradle gives it no input otherwise.
+def asked = gradle.startParameter.taskNames as Set
 allprojects {
     tasks.withType(JavaExec).configureEach {
-        if (name in ['run', 'runClient', 'bootRun', 'runJvm']) {
+        if (path in asked) {
             standardInput = System.in
         }
     }

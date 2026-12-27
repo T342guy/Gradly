@@ -80,6 +80,28 @@ fn configured_root(dir: &Path, config: &Config, inside: Option<&Path>) -> Result
     }
 }
 
+/// The folder with the wrapper for a build. A build inside another one, such as
+/// `build-logic`, has none of its own, so the folders above are searched too, but
+/// never outside the repository.
+pub fn wrapper_dir(root: &Path) -> Option<&Path> {
+    let name = wrapper_name();
+    if root.join(name).is_file() {
+        return Some(root);
+    }
+    let top = root.ancestors().find(|dir| dir.join(".git").exists())?;
+    root.ancestors()
+        .take_while(|dir| dir.starts_with(top))
+        .find(|dir| dir.join(name).is_file())
+}
+
+pub fn wrapper_name() -> &'static str {
+    if cfg!(windows) {
+        "gradlew.bat"
+    } else {
+        "gradlew"
+    }
+}
+
 fn is_build(dir: &Path) -> bool {
     let has = |name: &str| dir.join(name).is_file();
     has("settings.gradle.kts")
@@ -125,7 +147,7 @@ fn same(a: &Path, b: &Path) -> bool {
 }
 
 /// Removes `.` and `..` without following links, so paths stay as the user knows them.
-fn normalize(path: &Path) -> PathBuf {
+pub fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {
@@ -141,7 +163,7 @@ fn normalize(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::locate;
+    use super::{locate, wrapper_dir, wrapper_name};
     use std::fs;
     use std::path::Path;
 
@@ -207,6 +229,21 @@ mod tests {
         write(repo.path(), "two/settings.gradle", "");
         let error = locate(repo.path()).unwrap_err();
         assert!(error.message.contains("one, two"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_build_inside_another_uses_the_wrapper_above() {
+        let repo = repo();
+        let inner = repo.path().join("build-logic");
+        write(&inner, "settings.gradle", "");
+        assert_eq!(wrapper_dir(&inner), None);
+        write(repo.path(), wrapper_name(), "");
+        assert_eq!(wrapper_dir(&inner), Some(repo.path()));
+        write(&inner, wrapper_name(), "");
+        assert_eq!(wrapper_dir(&inner), Some(inner.as_path()));
+        // A wrapper above the repository is someone else's.
+        fs::create_dir_all(repo.path().join("other/.git")).unwrap();
+        assert_eq!(wrapper_dir(&repo.path().join("other")), None);
     }
 
     #[test]

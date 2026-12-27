@@ -13,10 +13,11 @@ pub const FILE_NAME: &str = "gradly.toml";
 pub const CHANGEABLE: [&str; 5] = ["build", "test", "check", "run", "clean"];
 
 /// Built-in commands that always mean the same thing.
-pub const RESERVED: [&str; 10] = [
+pub const RESERVED: [&str; 11] = [
     "watch",
     "parts",
     "tasks",
+    "setup",
     "init",
     "doctor",
     "completions",
@@ -52,6 +53,8 @@ pub struct Defaults {
     pub test: Option<Vec<String>>,
     pub check: Option<Vec<String>>,
     pub clean: Option<Vec<String>>,
+    /// The usual variant of Android parts with product flavors.
+    pub variant: Option<String>,
 }
 
 impl Defaults {
@@ -146,6 +149,7 @@ mod tests {
             [defaults]
             run = "server"
             build = ["app"]
+            variant = "freeDebug"
             [parts]
             phone = ":simphone"
             [commands.container]
@@ -162,6 +166,7 @@ mod tests {
         .unwrap();
         assert_eq!(config.commands.len(), 3);
         assert_eq!(config.defaults.parts("build").unwrap(), ["app"]);
+        assert_eq!(config.defaults.variant.as_deref(), Some("freeDebug"));
         assert_eq!(config.parts["phone"], ":simphone");
     }
 

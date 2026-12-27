@@ -1,14 +1,13 @@
 //! Shows a build as it happens, one line of Gradle's output at a time.
 
-use std::collections::HashSet;
-use std::io::Write;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::diagnostics::{Diagnostic, Level};
 use super::junit::Results;
 use super::parse::{Line, Outcome, parse};
-use super::ui::{self, BAD, BUSY, DIM, GOOD, count, seconds, short};
+use super::ui::{self, BAD, BUSY, DIM, GOOD, count, errln, outln, seconds, short};
 use crate::android::Apk;
 use crate::plan::Goal;
 
@@ -18,6 +17,8 @@ pub struct Shown {
     pub path: String,
     pub label: String,
     pub build_dir: PathBuf,
+    /// Its tasks that run tests.
+    pub tests: BTreeSet<String>,
 }
 
 pub struct Renderer {
@@ -29,6 +30,8 @@ pub struct Renderer {
     drawn: bool,
     preparing: Option<&'static str>,
     waiting: bool,
+    /// Finding no test at all is a failure, which Gradle was told not to report.
+    must_match: bool,
     build: Build,
 }
 
@@ -43,11 +46,17 @@ struct Build {
     open: Option<Open>,
     compiled: HashSet<(String, bool)>,
     seen: HashSet<Diagnostic>,
-    errors: usize,
+    /// How many errors each project has.
+    errors: HashMap<String, usize>,
     warnings: usize,
     tests: Vec<TestTask>,
+    /// Tests that passed, failed or were skipped.
+    ran: usize,
     passed: usize,
-    failed: usize,
+    /// How many tests failed in each project.
+    failed: HashMap<String, usize>,
+    /// A test task ran, but where its results are is not known.
+    unknown_results: bool,
     /// Gradle's own lines about failed tests, in case there are no result files.
     held: Vec<String>,
     held_failures: usize,
@@ -83,11 +92,13 @@ impl Build {
             open: None,
             compiled: HashSet::new(),
             seen: HashSet::new(),
-            errors: 0,
+            errors: HashMap::new(),
             warnings: 0,
             tests: Vec::new(),
+            ran: 0,
             passed: 0,
-            failed: 0,
+            failed: HashMap::new(),
+            unknown_results: false,
             held: Vec::new(),
             held_failures: 0,
             failure: Vec::new(),
@@ -109,7 +120,22 @@ impl Renderer {
             drawn: false,
             preparing: None,
             waiting: false,
+            must_match: false,
             build: Build::new(),
+        }
+    }
+
+    /// For a test filter that has to match something in any one part.
+    pub fn must_match(mut self, must: bool) -> Self {
+        self.must_match = must;
+        self
+    }
+
+    /// Takes a line, but shows only what Gradle has to wait for.
+    pub fn progress(&mut self, text: &str) {
+        self.preparing = None;
+        if let Line::Preparing(_) = parse(text) {
+            self.line(text);
         }
     }
 
@@ -120,6 +146,8 @@ impl Renderer {
             return;
         }
         match parse(text) {
+            // What a build script prints belongs to no task.
+            Line::Noise if text.starts_with("> Configure project ") => self.build.current = None,
             Line::Blank | Line::Noise => {}
             Line::Task { path, outcome } => self.task(path, outcome),
             Line::Diagnostic(diagnostic) if diagnostic.javac => {
@@ -145,7 +173,7 @@ impl Renderer {
                 if self.waiting {
                     self.waiting = false;
                     self.build = Build::new();
-                    anstream::eprintln!();
+                    errln!();
                 }
                 self.clear();
                 ui::status(BUSY, "Changed", &short(&path, &self.cwd));
@@ -223,7 +251,7 @@ impl Renderer {
             return;
         }
         if outcome != Outcome::Failed
-            && let Some(variant @ ("Debug" | "Release")) = task.strip_prefix("assemble")
+            && let Some(variant) = task.strip_prefix("assemble")
             && let Some(part) = self.parts.iter().find(|p| p.path == project)
             && let Some(apk) = Apk::read(&part.build_dir, variant)
         {
@@ -233,21 +261,31 @@ impl Renderer {
         let known = self.build.tests.iter_mut().find(|t| t.path == path);
         if let Some(known) = known {
             known.outcome = outcome;
-        } else if outcome != Outcome::Skipped && self.results_dir(&path).is_some() {
-            self.build.tests.push(TestTask {
-                path,
-                outcome,
-                early: false,
-            });
+        } else if outcome != Outcome::Skipped {
+            if self.results_dir(&path).is_some() {
+                self.build.tests.push(TestTask {
+                    path,
+                    outcome,
+                    early: false,
+                });
+            } else if self.is_test(&path) {
+                self.build.unknown_results = true;
+            }
         }
         if outcome != Outcome::Ran {
             self.flush_tests(false);
         }
     }
 
+    fn is_test(&self, path: &str) -> bool {
+        let (project, task) = split(path);
+        let part = self.parts.iter().find(|p| p.path == project);
+        part.is_some_and(|part| part.tests.contains(task))
+    }
+
     fn results_dir(&self, path: &str) -> Option<PathBuf> {
         let (project, task) = split(path);
-        if !task.to_lowercase().contains("test") {
+        if !task.to_lowercase().contains("test") && !self.is_test(path) {
             return None;
         }
         let part = self.parts.iter().find(|p| p.path == project)?;
@@ -304,8 +342,12 @@ impl Renderer {
             BAD
         };
         ui::status(style, "Tested", &text);
+        self.build.ran += results.total();
         self.build.passed += results.passed;
-        self.build.failed += results.failures.len();
+        if !results.failures.is_empty() {
+            let failed = self.build.failed.entry(project.to_owned()).or_default();
+            *failed += results.failures.len();
+        }
         for failure in &results.failures {
             let class = failure.class.rsplit('.').next().unwrap_or(&failure.class);
             let mut message = format!("test failed: {class} > {}", failure.name);
@@ -318,7 +360,7 @@ impl Renderer {
                 message += line;
             }
             ui::error(&message);
-            anstream::eprintln!();
+            errln!();
         }
     }
 
@@ -329,11 +371,15 @@ impl Renderer {
             return;
         }
         match diagnostic.level {
-            Level::Error => self.build.errors += 1,
+            Level::Error => {
+                let current = self.build.current.as_ref();
+                let project = current.map_or(":", |(path, _)| split(path).0).to_owned();
+                *self.build.errors.entry(project).or_default() += 1;
+            }
             Level::Warning => self.build.warnings += 1,
         }
         self.clear();
-        anstream::eprintln!("{}", diagnostic.render(&self.cwd));
+        errln!("{}", diagnostic.render(&self.cwd));
     }
 
     /// A line gradly has no special meaning for: it is shown as it is.
@@ -362,7 +408,7 @@ impl Renderer {
         }
         self.clear();
         if self.build.text_after_diagnostic {
-            anstream::eprintln!("  {text}");
+            errln!("  {text}");
             return;
         }
         if let Some((path, false)) = current
@@ -380,20 +426,25 @@ impl Renderer {
             self.build.current = Some((path, true));
         }
         // The build's own output, so it goes where output goes.
-        anstream::println!("{text}");
-        let _ = std::io::stdout().flush();
+        outln!("{text}");
     }
 
     /// Gradle has nothing more to say. Shows what went wrong, and the last line.
-    pub fn finish(&mut self, ok: bool) {
+    /// False if there is something wrong that Gradle does not know of.
+    pub fn finish(&mut self, ok: bool) -> bool {
+        if self.waiting {
+            // Continuous mode ends here, and showed the last build already.
+            return true;
+        }
         self.close();
         self.build.open = None;
         self.flush_tests(true);
         self.clear();
         let build = &mut self.build;
-        if build.held_failures > build.failed || (build.failed == 0 && !build.held.is_empty()) {
+        let failed: usize = build.failed.values().sum();
+        if build.held_failures > failed || (failed == 0 && !build.held.is_empty()) {
             for line in std::mem::take(&mut build.held) {
-                anstream::eprintln!("{line}");
+                errln!("{line}");
             }
         }
         let time = seconds(build.started.elapsed());
@@ -402,11 +453,17 @@ impl Renderer {
                 self.failure(&failure);
             }
             ui::status(BAD, "Failed", &format!("in {time}"));
-            return;
+            return true;
+        }
+        if self.must_match && build.ran == 0 && !build.unknown_results {
+            ui::error("no test matches the filter in any part");
+            ui::help("it is compared with the full name: package.Class.method");
+            ui::status(BAD, "Failed", &format!("in {time}"));
+            return false;
         }
         // On success there is no failure text; never lose it if there is.
         for line in &build.failure {
-            anstream::eprintln!("{line}");
+            errln!("{line}");
         }
         for apk in &build.apks {
             ui::status(GOOD, "Packaged", &short(apk, &self.cwd));
@@ -426,6 +483,7 @@ impl Renderer {
             text += &format!(" · {}", count(build.warnings, "warning"));
         }
         ui::status(GOOD, "Finished", &text);
+        true
     }
 
     fn failure(&self, failure: &Failure) {
@@ -440,6 +498,8 @@ impl Renderer {
         if let Some(path) = task {
             let (project, name) = split(path);
             let label = self.label(project);
+            let errors = build.errors.get(project).copied().unwrap_or(0);
+            let failed = build.failed.get(project).copied().unwrap_or(0);
             let repeats = [
                 "Compilation failed; see the compiler",
                 "Compilation error. See log for more details",
@@ -447,21 +507,21 @@ impl Renderer {
                 "GradleKotlinCompilerWork",
                 "GradleCompilerRunnerWithWorkers",
             ];
-            if build.errors > 0 && is_compile(name) && repeats.iter().any(|r| what.contains(r)) {
-                let errors = count(build.errors, "error");
+            if errors > 0 && is_compile(name) && repeats.iter().any(|r| what.contains(r)) {
+                let errors = count(errors, "error");
                 ui::error(&format!("could not compile {label}: {errors}"));
                 return;
             }
-            if build.failed > 0
+            if failed > 0
                 && let Some((_, report)) = what.split_once("There were failing tests. See the ")
             {
-                let tests = count(build.failed, "test");
+                let tests = count(failed, "test");
                 ui::error(&format!("{tests} failed in {label}"));
                 ui::help(&format!("the {report}"));
                 return;
             }
         }
-        if build.errors > 0 && first.starts_with("Script compilation error") {
+        if !build.errors.is_empty() && first.starts_with("Script compilation error") {
             let script = failure.place.as_deref().unwrap_or("a build script");
             ui::error(&format!("could not compile {script}"));
             return;
@@ -469,10 +529,10 @@ impl Renderer {
 
         ui::error(if what.is_empty() { first } else { &what });
         if let Some(place) = &failure.place {
-            anstream::eprintln!("  {}-->{:#} {place}", ui::LINE, ui::LINE);
+            errln!("  {}-->{:#} {place}", ui::LINE, ui::LINE);
         }
         for line in &failure.other {
-            anstream::eprintln!("  {line}");
+            errln!("  {line}");
         }
         for help in &failure.help {
             ui::help(help);
@@ -497,6 +557,7 @@ impl Renderer {
             Goal::Check => "Checking",
             Goal::Clean => "Cleaning",
             Goal::Task => "Running",
+            Goal::Model => "Working",
         };
         let time = seconds(self.build.started.elapsed());
         let mut text = match (self.preparing, self.build.done) {
@@ -517,15 +578,13 @@ impl Renderer {
             text = text.chars().take(room.saturating_sub(1)).collect();
             text.push('…');
         }
-        anstream::eprint!("\r\x1b[2K{BUSY}{verb:>12}{BUSY:#} {text}");
-        let _ = std::io::stderr().flush();
+        ui::to_stderr(format_args!("\r\x1b[2K{BUSY}{verb:>12}{BUSY:#} {text}"));
         self.drawn = true;
     }
 
     pub fn clear(&mut self) {
         if std::mem::take(&mut self.drawn) {
-            anstream::eprint!("\r\x1b[2K");
-            let _ = std::io::stderr().flush();
+            ui::to_stderr(format_args!("\r\x1b[2K"));
         }
     }
 }

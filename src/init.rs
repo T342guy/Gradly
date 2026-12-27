@@ -10,9 +10,12 @@ use crate::output::ui::{self, GOOD};
 use crate::parts::Parts;
 
 pub fn write(location: &Location, parts: &Parts) -> Result<()> {
+    create(location, &starter(location, parts), parts)
+}
+
+/// Never replaces a file, even one made since we looked.
+pub fn create(location: &Location, text: &str, parts: &Parts) -> Result<()> {
     let path = location.config_dir.join(config::FILE_NAME);
-    let text = starter(location, parts);
-    // Never replaces a file, even one made since we looked.
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -30,20 +33,31 @@ pub fn write(location: &Location, parts: &Parts) -> Result<()> {
     Ok(())
 }
 
+/// The line that says where the build is, if it is not beside the file.
+pub fn root(location: &Location) -> String {
+    match location.root.strip_prefix(&location.config_dir) {
+        Ok(below) if !below.as_os_str().is_empty() => {
+            let below = below.display().to_string().replace('\\', "/");
+            format!(
+                "\n# Where the Gradle build is, from here.\nroot = {}\n",
+                quoted(&below)
+            )
+        }
+        _ => String::new(),
+    }
+}
+
+/// Text as TOML writes it.
+pub fn quoted(text: &str) -> String {
+    toml::Value::from(text).to_string()
+}
+
 fn starter(location: &Location, parts: &Parts) -> String {
     let mut out = String::from(
         "# Settings for gradly. Everything here is optional.\n\
          # `gradly parts` lists the parts, and the commands made below.\n",
     );
-    if let Ok(below) = location.root.strip_prefix(&location.config_dir)
-        && !below.as_os_str().is_empty()
-    {
-        let below = below.display().to_string().replace('\\', "/");
-        let _ = write!(
-            out,
-            "\n# Where the Gradle build is, from here.\nroot = {below:?}\n"
-        );
-    }
+    out += &root(location);
 
     let all = parts.all();
     let can_run: Vec<String> = all
@@ -84,7 +98,7 @@ fn starter(location: &Location, parts: &Parts) -> String {
          # [commands.publish]\n\
          # tasks = [\"publishToMavenLocal\"]\n"
     );
-    if let Some(program) = all.iter().find(|p| p.run_task().is_some()) {
+    if let Some(program) = all.iter().find(|p| !p.run_tasks().is_empty()) {
         let _ = write!(
             out,
             "\n# A program with arguments that are always the same.\n\

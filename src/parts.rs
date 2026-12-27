@@ -1,9 +1,10 @@
 //! Turns the names people type into Gradle projects.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::config::Config;
 use crate::error::{Error, Result, closest};
+use crate::locate::normalize;
 use crate::model::{Model, Project};
 
 pub struct Parts<'a> {
@@ -62,7 +63,6 @@ impl<'a> Parts<'a> {
 
     /// The project the current folder is in.
     fn here(&self) -> Result<&'a Project> {
-        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
         let cwd = real(self.cwd);
         self.model
             .projects
@@ -78,6 +78,15 @@ impl<'a> Parts<'a> {
                 Error::not_found(format!(
                     "gradly.toml says `{name}` is {path}, but the build has no such part"
                 ))
+            });
+        }
+        // `./demo` and `../core` are folders, as a shell would write them.
+        if ["./", "../"].iter().any(|start| name.starts_with(start)) || name == ".." {
+            let dir = real(&normalize(&self.cwd.join(name)));
+            let found = self.model.projects.iter().find(|p| real(&p.dir) == dir);
+            return found.ok_or_else(|| {
+                Error::not_found(format!("the folder `{name}` is not a part of the build"))
+                    .help("`gradly parts` lists the parts")
             });
         }
         let path = colons(name);
@@ -158,6 +167,10 @@ impl<'a> Parts<'a> {
     }
 }
 
+fn real(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_owned())
+}
+
 /// The root project has no name in its path. If it holds no code its name means
 /// nothing to anyone.
 fn is_root_called(project: &Project, name: &str) -> bool {
@@ -223,6 +236,17 @@ mod tests {
         check("", |parts| {
             assert_eq!(paths(parts.find("core")), [":core"]);
             assert_eq!(paths(parts.find("legacy/core")), [":legacy:core"]);
+        });
+    }
+
+    #[test]
+    fn a_folder_is_a_part_as_seen_from_here() {
+        check("", |parts| {
+            // From /work/samples/demo/src.
+            assert_eq!(paths(parts.find("../../app")), [":samples:app"]);
+            assert_eq!(paths(parts.find("..")), [":samples:demo"]);
+            assert_eq!(paths(parts.find("../../../server/")), [":server"]);
+            assert!(parts.find("./server").is_err());
         });
     }
 

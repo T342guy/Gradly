@@ -15,7 +15,6 @@ Without a part, a command works on all of them. `.` is the part you are in.";
     version,
     about = "A cargo-style command line for Gradle",
     after_help = AFTER_HELP,
-    disable_help_subcommand = true,
     subcommand_required = true,
     arg_required_else_help = true
 )]
@@ -65,13 +64,25 @@ pub enum Cmd {
         /// Build the release variant of Android parts
         #[arg(short, long)]
         release: bool,
+        /// Build this variant of Android parts, such as freeDebug
+        #[arg(long, value_name = "NAME")]
+        variant: Option<String>,
+        /// Carry on after a failure, and show everything that failed
+        #[arg(short, long)]
+        keep_going: bool,
     },
     /// Run tests
     #[command(visible_alias = "t")]
     Test {
         #[arg(value_name = "PART")]
         parts: Vec<String>,
-        /// Only tests with this in their name; needs one part
+        /// Test this variant of Android parts, such as freeDebug
+        #[arg(long, value_name = "NAME")]
+        variant: Option<String>,
+        /// Carry on after a failure, and show everything that failed
+        #[arg(short, long)]
+        keep_going: bool,
+        /// Only tests with this in their name
         #[arg(last = true, value_name = "FILTER")]
         filters: Vec<String>,
     },
@@ -79,6 +90,9 @@ pub enum Cmd {
     Check {
         #[arg(value_name = "PART")]
         parts: Vec<String>,
+        /// Carry on after a failure, and show everything that failed
+        #[arg(short, long)]
+        keep_going: bool,
     },
     /// Start a program, or install and open an Android app
     #[command(visible_alias = "r")]
@@ -88,6 +102,9 @@ pub enum Cmd {
         /// Install the release variant of an Android app
         #[arg(short, long)]
         release: bool,
+        /// Install this variant of an Android app, such as freeDebug
+        #[arg(long, value_name = "NAME")]
+        variant: Option<String>,
         /// The phone or emulator to use, as `adb devices` names it
         #[arg(short, long, value_name = "SERIAL")]
         device: Option<String>,
@@ -118,7 +135,13 @@ pub enum Cmd {
         #[arg(value_name = "PART")]
         part: Option<String>,
     },
-    /// Write a gradly.toml to start from
+    /// Look at this build, ask a few questions, and write a gradly.toml
+    Setup {
+        /// Ask nothing, and add every command that was found
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Write a gradly.toml with examples to start from
     Init,
     /// Look for problems with Java, Gradle, Android and gradly.toml
     Doctor,
@@ -170,7 +193,11 @@ pub struct Request {
     pub parts: Vec<String>,
     pub args: Vec<String>,
     pub release: bool,
+    pub variant: Option<String>,
     pub device: Option<String>,
+    pub keep_going: bool,
+    /// Gradle properties for this command alone, from a step in gradly.toml.
+    pub properties: Vec<String>,
 }
 
 /// Either something to run, or one of the commands about gradly itself.
@@ -184,11 +211,23 @@ pub enum Parsed {
     Own(Cmd, Global),
 }
 
+/// Where the command is: at the first word that is no flag, and no value of one.
+pub fn command_at(words: &[String]) -> Option<usize> {
+    let mut at = 0;
+    while words.get(at)?.starts_with('-') {
+        // `-P a=1` is two words, and `-Pa=1` is one.
+        let short = !words[at].starts_with("--");
+        let takes_next = short && words[at].find('P') == Some(words[at].len() - 1);
+        at += if takes_next { 2 } else { 1 };
+    }
+    Some(at)
+}
+
 /// Reads a command line, without the program name.
 pub fn parse(words: &[String]) -> std::result::Result<Parsed, clap::Error> {
     // These two take the rest of the line as it is, flags and all, which clap
     // would take for its own.
-    if let Some(at) = words.iter().position(|w| !w.starts_with('-')) {
+    if let Some(at) = command_at(words) {
         let rest = &words[at + 1..];
         let help = rest
             .first()
@@ -226,24 +265,43 @@ pub fn parse(words: &[String]) -> std::result::Result<Parsed, clap::Error> {
         ..Request::default()
     };
     let request = match command {
-        Cmd::Build { parts, release } => Request {
+        Cmd::Build {
+            parts,
             release,
+            variant,
+            keep_going,
+        } => Request {
+            release,
+            variant,
+            keep_going,
             ..request("build", parts)
         },
-        Cmd::Test { parts, filters } => Request {
+        Cmd::Test {
+            parts,
+            variant,
+            keep_going,
+            filters,
+        } => Request {
             args: filters,
+            variant,
+            keep_going,
             ..request("test", parts)
         },
-        Cmd::Check { parts } => request("check", parts),
+        Cmd::Check { parts, keep_going } => Request {
+            keep_going,
+            ..request("check", parts)
+        },
         Cmd::Clean { parts } => request("clean", parts),
         Cmd::Run {
             part,
             release,
+            variant,
             device,
             args,
         } => Request {
             args,
             release,
+            variant,
             device,
             ..request("run", part.into_iter().collect())
         },
@@ -287,7 +345,16 @@ pub fn parse_step(step: &str) -> Result<Request> {
         )));
     }
     match parse(&words) {
-        Ok(Parsed::Run { request, .. }) => Ok(request),
+        Ok(Parsed::Run { global, .. }) if global.raw || global.dry_run || global.verbose => {
+            Err(wrong("cannot use --raw, -n or -v".into())
+                .help("they work for the whole command: write them after it"))
+        }
+        Ok(Parsed::Run {
+            request, global, ..
+        }) => Ok(Request {
+            properties: global.properties,
+            ..request
+        }),
         Ok(Parsed::Own(..)) => Err(wrong("is not a build step".into())),
         Err(e) => {
             let text = e.render().to_string();
@@ -390,6 +457,31 @@ mod tests {
     }
 
     #[test]
+    fn a_property_may_be_a_word_of_its_own() {
+        for line in ["-P a=1 watch test core", "-nP a=1 watch test core"] {
+            let (request, watch, global) = run(line);
+            assert!(watch, "{line}");
+            assert_eq!(request.parts, ["core"], "{line}");
+            assert_eq!(global.properties, ["a=1"], "{line}");
+        }
+        let line = words("-P a=1 gradle --raw");
+        let Parsed::Own(Cmd::Gradle { args }, global) = parse(&line).unwrap() else {
+            panic!();
+        };
+        assert_eq!((args, global.raw), (vec!["--raw".to_owned()], false));
+        assert_eq!(command_at(&words("-P")), None);
+        assert_eq!(command_at(&words("-PP build")), Some(1));
+    }
+
+    #[test]
+    fn help_is_a_command() {
+        for line in ["help", "help build", "--help", "build --help"] {
+            let error = parse(&words(line)).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp, "{line}");
+        }
+    }
+
+    #[test]
     fn gradle_gets_everything_unchanged() {
         let line = words("-v gradle -q --raw -Pa=1 :app:run --args='a b' --help");
         let Parsed::Own(Cmd::Gradle { args }, global) = parse(&line).unwrap() else {
@@ -403,6 +495,9 @@ mod tests {
     fn steps_are_gradly_commands() {
         let step = parse_step("run server -- --name 'Sam Smith' \"\"").unwrap();
         assert_eq!(step.args, ["--name", "Sam Smith", ""]);
+        assert_eq!(parse_step("build -Pa=1").unwrap().properties, ["a=1"]);
+        assert!(parse_step("build -k").unwrap().keep_going);
+        assert!(parse_step("build -n").is_err());
         assert!(parse_step("doctor").is_err());
         assert!(parse_step("run 'server").is_err());
         assert!(parse_step("  ").is_err());

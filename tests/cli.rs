@@ -5,7 +5,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const GRADLEW: &str = r#"#!/bin/sh
 if [ -n "$GRADLY_MODEL_OUT" ]; then
@@ -45,7 +45,7 @@ impl Build {
         let build = Self {
             dir: tempfile::tempdir().unwrap(),
         };
-        let part = |path: &str, plugins: &str, tasks: &str| {
+        let part = |path: &str, plugins: &str, tasks: &str, runs: &str, tests: &str| {
             let dir = path.replace(':', "/");
             let list = |s: &str| {
                 let quoted: Vec<_> = s.split_whitespace().map(|w| format!("\"{w}\"")).collect();
@@ -53,23 +53,29 @@ impl Build {
             };
             format!(
                 r#"{{"path":"{path}","name":"{}","dir":"@ROOT@{dir}","buildFile":"@ROOT@{dir}/build.gradle.kts",
-                "buildDir":"@ROOT@{dir}/build","java":null,"plugins":[{}],"tasks":[{}]}}"#,
+                "buildDir":"@ROOT@{dir}/build","java":null,"plugins":[{}],"tasks":[{}],
+                "runs":[{}],"tests":[{}]}}"#,
                 path.rsplit(':').next().unwrap(),
                 list(plugins),
-                list(tasks)
+                list(&format!("{tasks} {runs} {tests}")),
+                list(runs),
+                list(tests)
             )
         };
-        let usual = "assemble check classes clean test";
-        let android = "assembleDebug assemble check clean installDebug testDebugUnitTest";
+        let usual = "assemble check classes clean";
+        let android = "assembleDebug assemble check clean installDebug";
+        let app = "com.android.application";
         let parts = [
             part(
                 ":app",
                 "java application",
-                &format!("{usual} run hello bad"),
+                &format!("{usual} hello bad spotlessApply"),
+                "run",
+                "test",
             ),
-            part(":tools:jlib", "java", usual),
-            part(":phone", "com.android.application", android),
-            part(":keyboard", "com.android.application", android),
+            part(":tools:jlib", "java", usual, "", "test"),
+            part(":phone", app, android, "", "testDebugUnitTest"),
+            part(":keyboard", app, android, "", "testDebugUnitTest"),
         ];
         let model = format!(
             r#"{{"gradle":"9.9.1","java":"25","javaHome":"/jdk","projects":[{}]}}"#,
@@ -115,16 +121,28 @@ impl Build {
         self.read("calls.txt").lines().map(str::to_owned).collect()
     }
 
-    fn gradly(&self, args: &[&str]) -> Ran {
-        let output = Command::new(env!("CARGO_BIN_EXE_gradly"))
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gradly"));
+        command
             .args(args)
             .current_dir(self.root())
+            .stdin(Stdio::null())
+            .env("HOME", self.root().join("home"))
+            .env("SHELL", "/bin/bash")
             .env("XDG_CACHE_HOME", self.root().join("cache"))
             .env("ANDROID_HOME", self.root().join("sdk"))
+            .env_remove("GRADLE_USER_HOME")
             .env_remove("FORCE_COLOR")
-            .env_remove("CLICOLOR_FORCE")
-            .output()
-            .unwrap();
+            .env_remove("CLICOLOR_FORCE");
+        command
+    }
+
+    fn gradly(&self, args: &[&str]) -> Ran {
+        Self::ran(&mut self.command(args))
+    }
+
+    fn ran(command: &mut Command) -> Ran {
+        let output = command.output().unwrap();
         Ran {
             code: output.status.code().unwrap(),
             out: String::from_utf8(output.stdout).unwrap(),
@@ -396,4 +414,235 @@ fn gradle_gets_everything_unchanged() {
     let build = Build::new();
     build.gradly(&["gradle", "-q", ":app:run", "--args=a b", "--help"]);
     assert_eq!(build.calls(), ["-q :app:run --args=a b --help"]);
+}
+
+#[test]
+fn a_property_before_watch_is_no_crash() {
+    let build = Build::new();
+    let ran = build.gradly(&["-n", "-P", "a=1", "watch", "test", "app"]);
+    assert_eq!(ran.code, 0, "{}", ran.err);
+    has(
+        &ran.out,
+        "./gradlew --console=plain --continuous :app:test -Pa=1\n",
+    );
+}
+
+#[test]
+fn a_closed_pipe_is_no_crash() {
+    let build = Build::new();
+    build.gradly(&["parts"]);
+    build.replay("custom", 0);
+    for args in [
+        &["parts"] as &[&str],
+        &["hello"],
+        &["completions", "bash"],
+        &["-n", "build"],
+    ] {
+        let closed = || {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            writer
+        };
+        let ran = Build::ran(build.command(args).stdout(closed()));
+        assert_eq!(ran.code, 0, "{args:?}: {}", ran.err);
+        has_not(&ran.err, "panicked");
+        // `2>&1 | head -1` closes both.
+        let ran = Build::ran(build.command(args).stdout(closed()).stderr(closed()));
+        assert_eq!(ran.code, 0, "{args:?}");
+    }
+}
+
+#[test]
+fn help_needs_no_build() {
+    let build = Build::new();
+    let nowhere = tempfile::tempdir().unwrap();
+    let ran = Build::ran(build.command(&["help"]).current_dir(nowhere.path()));
+    assert_eq!(ran.code, 0, "{}", ran.err);
+    has(&ran.out, "Usage: gradly");
+    has(&build.gradly(&["help", "test"]).out, "FILTER");
+    assert!(build.calls().is_empty());
+}
+
+#[test]
+fn each_part_that_fails_has_its_own_count() {
+    let build = Build::new();
+    build.replay("two_compile_failures", 1);
+    let ran = build.gradly(&["build", "app", "jlib", "--keep-going"]);
+    has(&ran.err, "error: could not compile app: 1 error\n");
+    has(&ran.err, "error: could not compile jlib: 2 errors\n");
+    has(&build.calls()[1], "--continue");
+}
+
+#[test]
+fn the_end_of_watching_repeats_nothing() {
+    let build = Build::new();
+    build.replay("watch", 0);
+    let ran = build.gradly(&["watch", "build", "app"]);
+    assert_eq!(ran.code, 0);
+    has(&ran.err, "Watching for changes");
+    assert_eq!(ran.err.matches("Finished").count(), 1, "{}", ran.err);
+}
+
+#[test]
+fn a_build_inside_another_uses_the_gradlew_above() {
+    let build = Build::new();
+    build.write(".git/HEAD", "");
+    build.write("build-logic/settings.gradle", "");
+    let inner = build.root().join("build-logic");
+    let ran = Build::ran(build.command(&["-v", "gradle", "help"]).current_dir(&inner));
+    has(&ran.err, "../gradlew help");
+    assert_eq!(build.read("build-logic/calls.txt"), "help\n");
+}
+
+#[test]
+fn the_sdk_in_local_properties_wins() {
+    let build = Build::new();
+    has(&build.gradly(&["doctor"]).err, "/sdk\n");
+    let other = build.root().join("other-sdk");
+    fs::create_dir(&other).unwrap();
+    build.write(
+        "local.properties",
+        &format!("sdk.dir={}\n", other.display()),
+    );
+    has(&build.gradly(&["doctor"]).err, "/other-sdk\n");
+}
+
+#[test]
+fn the_default_part_is_marked_however_it_is_written() {
+    let build = Build::new();
+    for name in ["app", ":app", "app:run"] {
+        build.write("gradly.toml", &format!("[defaults]\nrun = \"{name}\"\n"));
+        let ran = build.gradly(&["parts"]);
+        has(&ran.out, "(`gradly run` starts it)");
+        assert_eq!(ran.out.matches("starts it").count(), 1, "{name}");
+        has(&build.gradly(&["doctor"]).err, "gradly.toml is valid");
+    }
+}
+
+#[test]
+fn doctor_knows_when_java_is_too_new() {
+    let build = Build::new();
+    let java = "#!/bin/sh\necho 'openjdk version \"25.0.1\" 2025-10-21' >&2\n";
+    build.program("jdk/bin/java", java);
+    build.write("gradle/wrapper/gradle-wrapper.jar", "");
+    let doctor = |gradle: &str| {
+        let url = format!("distributionUrl=https\\://x/gradle-{gradle}-bin.zip\n");
+        build.write("gradle/wrapper/gradle-wrapper.properties", &url);
+        let jdk = build.root().join("jdk");
+        Build::ran(build.command(&["doctor"]).env("JAVA_HOME", jdk))
+    };
+    let ran = doctor("8.10.2");
+    assert_eq!(ran.code, 1);
+    has(
+        &ran.err,
+        "too new for Gradle 8.10, which runs on Java 23 at most",
+    );
+    has(&ran.err, "Gradle 9.1 or newer");
+    assert_eq!(doctor("9.9.4").code, 0);
+    // The build can ask for another Java than the one that starts gradlew.
+    build.write(
+        "gradle/gradle-daemon-jvm.properties",
+        "toolchainVersion=21\n",
+    );
+    let ran = doctor("8.10.2");
+    assert_eq!(ran.code, 0, "{}", ran.err);
+    has(&ran.err, "Java 21, asked for in gradle/gradle-daemon-jvm");
+}
+
+#[test]
+fn a_filter_has_to_match_somewhere() {
+    let build = Build::new();
+    build.write("replay.txt", "> Task :app:test\n\nBUILD SUCCESSFUL in 1s\n");
+    // Where the results are is not known, so nothing can be said about them.
+    let ran = build.gradly(&["test", "--", "Pin"]);
+    assert_eq!(ran.code, 0, "{}", ran.err);
+    has(
+        &build.calls()[1],
+        "filter.init.gradle :app:test --tests *Pin* ",
+    );
+
+    let results = "app/build/test-results/test";
+    fs::create_dir_all(build.root().join(results)).unwrap();
+    let ran = build.gradly(&["test", "--", "Pin"]);
+    assert_eq!(ran.code, 1);
+    has(&ran.err, "error: no test matches the filter in any part");
+
+    let passed = "<testsuite><testcase name=\"works\" classname=\"a.Pin\"/></testsuite>";
+    build.write(&format!("{results}/TEST-a.xml"), passed);
+    let ran = build.gradly(&["test", "--", "Pin"]);
+    assert_eq!(ran.code, 0, "{}", ran.err);
+    has(&ran.err, "Tested app: 1 passed");
+}
+
+#[test]
+fn steps_go_on_if_they_are_told_to() {
+    let build = Build::new();
+    build.write(
+        "gradly.toml",
+        "[commands.check]\nsteps = [\"bad\", \"build app -Pa=1\"]\n",
+    );
+    build.replay("unknown_failure", 7);
+    assert_eq!(build.gradly(&["check", "--keep-going"]).code, 7);
+    assert_eq!(
+        build.calls()[1..],
+        [
+            "--console=plain :app:bad --continue",
+            "--console=plain :app:assemble --continue -Pa=1"
+        ]
+    );
+}
+
+#[test]
+fn setup_writes_a_file_that_works() {
+    let build = Build::new();
+    // Nobody is there to answer.
+    let ran = build.gradly(&["setup"]);
+    assert_eq!(ran.code, 2);
+    has(&ran.err, "gradly setup --yes");
+    assert_eq!(build.read("gradly.toml"), "");
+
+    let shown = build.gradly(&["setup", "--yes", "--dry-run"]);
+    assert_eq!(shown.code, 0, "{}", shown.err);
+    has(&shown.out, "[commands.fmt]");
+    assert_eq!(build.read("gradly.toml"), "");
+
+    let ran = build.gradly(&["setup", "--yes"]);
+    assert_eq!(ran.code, 0, "{}", ran.err);
+    assert_eq!(build.read("gradly.toml"), shown.out);
+    // Several parts can be run, and gradly does not choose.
+    has(&ran.err, "several parts can be run");
+    has_not(&shown.out, "[defaults]");
+    // The shell's own files are not touched without a yes.
+    has(&ran.err, "for Tab completion, add this to ");
+    assert_eq!(build.read("home/.bashrc"), "");
+
+    has(&build.gradly(&["doctor"]).err, "gradly.toml is valid");
+    has(&build.gradly(&["-n", "fmt"]).out, " :app:spotlessApply\n");
+}
+
+#[test]
+fn setup_changes_nothing_that_is_there() {
+    let build = Build::new();
+    // No line end, as some editors leave it.
+    let old = "# mine\n[commands.fmt]\ntasks = [\"hello\"]";
+    build.write("gradly.toml", old);
+    let ran = build.gradly(&["setup", "--yes"]);
+    assert_eq!(ran.code, 0, "{}", ran.err);
+    let new = build.read("gradly.toml");
+    assert!(new.starts_with(old), "{new}");
+    has(&new, "[commands.ci]");
+    assert_eq!(new.matches("commands.fmt").count(), 1);
+    has(
+        &build.gradly(&["setup", "--yes"]).err,
+        "everything there is to add",
+    );
+    assert_eq!(build.read("gradly.toml"), new);
+
+    // A file that cannot take more tables is left alone.
+    let odd = "commands = { fmt = { tasks = [\"hello\"] } }\n";
+    build.write("gradly.toml", odd);
+    let ran = build.gradly(&["setup", "--yes"]);
+    assert_eq!(ran.code, 2);
+    has(&ran.err, "add it by hand");
+    assert_eq!(build.read("gradly.toml"), odd);
 }

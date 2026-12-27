@@ -21,13 +21,14 @@ pub fn sdk(root: &Path) -> Option<Sdk> {
         dir,
         needs_env: false,
     };
+    // The order the Android plugin looks in.
+    if let Some(dir) = local_properties(root) {
+        return Some(known(dir));
+    }
     for name in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
         if let Some(dir) = std::env::var_os(name).filter(|v| !v.is_empty()) {
             return Some(known(dir.into()));
         }
-    }
-    if let Some(dir) = local_properties(root) {
-        return Some(known(dir));
     }
     let home = std::env::home_dir()?;
     let usual = if cfg!(target_os = "macos") {
@@ -191,7 +192,7 @@ pub struct Apk {
 }
 
 impl Apk {
-    /// `variant` is `Debug` or `Release`.
+    /// `variant` is written as in task names: `Debug`, `FreeRelease`.
     pub fn read(build_dir: &Path, variant: &str) -> Option<Self> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -204,7 +205,7 @@ impl Apk {
         struct Element {
             output_file: String,
         }
-        let dir = build_dir.join("outputs/apk").join(variant.to_lowercase());
+        let dir = apk_dir(&build_dir.join("outputs/apk"), variant)?;
         let json = std::fs::read(dir.join("output-metadata.json")).ok()?;
         let metadata: Metadata = serde_json::from_slice(&json).ok()?;
         Some(Self {
@@ -216,6 +217,26 @@ impl Apk {
                 .collect(),
         })
     }
+}
+
+/// `debug` for `Debug`, and `free/debug` for `FreeDebug`.
+fn apk_dir(base: &Path, variant: &str) -> Option<PathBuf> {
+    let folders = |dir: &Path| -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        entries.map(|e| e.path()).filter(|p| p.is_dir()).collect()
+    };
+    let variant = variant.to_lowercase();
+    let top = folders(base);
+    let below: Vec<PathBuf> = top.iter().flat_map(|dir| folders(dir)).collect();
+    top.into_iter().chain(below).find(|dir| {
+        let name: String = dir
+            .strip_prefix(base)
+            .into_iter()
+            .flatten()
+            .map(|part| part.to_string_lossy().to_lowercase())
+            .collect();
+        name == variant && dir.join("output-metadata.json").is_file()
+    })
 }
 
 #[cfg(test)]
@@ -293,5 +314,16 @@ mod tests {
         assert_eq!(apk.app_id, "org.quitlock.dev");
         assert_eq!(apk.files, [out.join("app-debug.apk")]);
         assert_eq!(Apk::read(dir.path(), "Release"), None);
+
+        let flavored = dir.path().join("outputs/apk/freeStore/debug");
+        std::fs::create_dir_all(&flavored).unwrap();
+        std::fs::write(
+            flavored.join("output-metadata.json"),
+            r#"{"applicationId":"org.quitlock.free","elements":[]}"#,
+        )
+        .unwrap();
+        let apk = Apk::read(dir.path(), "FreeStoreDebug").unwrap();
+        assert_eq!(apk.app_id, "org.quitlock.free");
+        assert_eq!(Apk::read(dir.path(), "Debug").unwrap().files.len(), 1);
     }
 }

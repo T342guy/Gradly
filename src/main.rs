@@ -4,6 +4,7 @@ mod android;
 mod cli;
 mod complete;
 mod config;
+mod detect;
 mod doctor;
 mod error;
 mod gradle;
@@ -13,6 +14,7 @@ mod model;
 mod output;
 mod parts;
 mod plan;
+mod setup;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -24,7 +26,7 @@ use gradle::Gradle;
 use locate::{Location, locate};
 use model::{Cache, Model};
 use output::render::Shown;
-use output::ui::{self, BOLD, BUSY, DIM, GOOD};
+use output::ui::{self, BOLD, BUSY, DIM, GOOD, errln, outln};
 use parts::{Parts, slashes};
 use plan::{Action, AndroidApp, Env, plan};
 
@@ -57,7 +59,7 @@ fn start(parsed: Parsed) -> Result<u8> {
     match parsed {
         // These work outside a build too.
         Parsed::Own(Cmd::Completions { shell }, _) => {
-            print!("{}", complete::script(shell));
+            ui::to_stdout(format_args!("{}", complete::script(shell)));
             Ok(0)
         }
         Parsed::Own(Cmd::Complete { words }, _) => {
@@ -164,13 +166,17 @@ impl App {
         if model.uses_android() {
             gradle.env = self.android_env();
         }
+        let mut first_failure = 0;
         for action in &actions {
             let code = self.act(action, watch, &gradle, &model, global)?;
-            if code != 0 {
+            if code != 0 && (!request.keep_going || gradle::is_cancelled()) {
                 return Ok(code);
             }
+            if first_failure == 0 {
+                first_failure = code;
+            }
         }
-        Ok(0)
+        Ok(first_failure)
     }
 
     fn act(
@@ -183,33 +189,33 @@ impl App {
     ) -> Result<u8> {
         let say = |args: &[String], env: &Env| {
             if global.dry_run {
-                println!("{}", gradle.describe(args, env));
+                outln!("{}", gradle.describe(args, env));
             } else if global.verbose {
-                anstream::eprintln!("{DIM}{}{DIM:#}", gradle.describe(args, env));
+                errln!("{DIM}{}{DIM:#}", gradle.describe(args, env));
             }
         };
         match action {
             Action::Gradle(call) => {
-                let args = gradle.call_args(call, watch);
+                let args = gradle.call_args(call, watch)?;
                 say(&args, &call.env);
                 if global.dry_run {
                     return Ok(0);
                 }
-                gradle.call(&args, &call.env, call.goal, self.shown(model), true)
+                gradle.call(&args, call, self.shown(model), true)
             }
             Action::Program(program) => {
                 if let Some(compile) = &program.compile {
+                    let tasks = [std::slice::from_ref(compile), &program.extra].concat();
                     let call = plan::Call {
-                        goal: plan::Goal::Build,
-                        args: vec![compile.clone()],
                         env: program.env.clone(),
+                        ..plan::Call::new(plan::Goal::Build, tasks)
                     };
-                    let args = gradle.call_args(&call, false);
+                    let args = gradle.call_args(&call, false)?;
                     say(&args, &call.env);
                     if !global.dry_run {
                         // What is typed or piped in is for the program.
                         let shown = self.shown(model);
-                        let code = gradle.call(&args, &call.env, call.goal, shown, false)?;
+                        let code = gradle.call(&args, &call, shown, false)?;
                         if code != 0 {
                             return Ok(code);
                         }
@@ -227,22 +233,14 @@ impl App {
                 if global.dry_run {
                     let device = app.device.as_deref().unwrap_or("DEVICE");
                     env.insert("ANDROID_SERIAL".into(), device.into());
-                    say(&self.install_args(app, gradle), &env);
-                    println!("# then opens {} on the device with adb", app.label);
+                    let args = gradle.call_args(&install_call(app, Env::new()), false)?;
+                    say(&args, &env);
+                    outln!("# then opens {} on the device with adb", app.label);
                     return Ok(0);
                 }
                 self.run_android(app, gradle, model, env, say)
             }
         }
-    }
-
-    fn install_args(&self, app: &AndroidApp, gradle: &Gradle) -> Vec<String> {
-        let call = plan::Call {
-            goal: plan::Goal::Build,
-            args: vec![app.install.clone()],
-            env: Env::new(),
-        };
-        gradle.call_args(&call, false)
     }
 
     fn run_android(
@@ -261,19 +259,19 @@ impl App {
         let device = android::choose(android::devices(&adb)?, app.device.as_deref())?;
         env.insert("ANDROID_SERIAL".into(), device.serial.clone());
 
-        let args = self.install_args(app, gradle);
-        say(&args, &env);
-        let code = gradle.call(&args, &env, plan::Goal::Build, self.shown(model), true)?;
+        let call = install_call(app, env);
+        let args = gradle.call_args(&call, false)?;
+        say(&args, &call.env);
+        let code = gradle.call(&args, &call, self.shown(model), true)?;
         if code != 0 {
             return Ok(code);
         }
         let name = device.describe();
         ui::status(GOOD, "Installed", &format!("{} on {name}", app.label));
 
-        let variant = if app.release { "Release" } else { "Debug" };
         let apk = model
             .project(&app.path)
-            .and_then(|part| android::Apk::read(&part.build_dir, variant))
+            .and_then(|part| android::Apk::read(&part.build_dir, &app.variant))
             .ok_or_else(|| {
                 Error::new(format!(
                     "could not find out the application ID of `{}`",
@@ -302,6 +300,7 @@ impl App {
                 path: project.path.clone(),
                 label: parts.label(project),
                 build_dir: project.build_dir.clone(),
+                tests: project.tests.clone(),
             })
             .collect()
     }
@@ -315,6 +314,12 @@ impl App {
                 Ok(0)
             }
             Cmd::Tasks { part } => self.tasks(part.as_deref(), global),
+            Cmd::Setup { yes } => {
+                let mode = setup::Mode::new(yes, global.dry_run)?;
+                let (model, _) = self.model(global)?;
+                setup::run(&self.location, &self.parts(&model), mode)?;
+                Ok(0)
+            }
             Cmd::Init => {
                 if self.location.has_config {
                     let path = self.location.config_dir.join(config::FILE_NAME);
@@ -330,14 +335,16 @@ impl App {
                 let mut gradle = self.gradle(global);
                 gradle.env = self.android_env();
                 if global.dry_run || global.verbose {
-                    eprintln!("{}", gradle.describe(&args, &Env::new()));
+                    errln!("{}", gradle.describe(&args, &Env::new()));
                 }
                 if global.dry_run {
                     return Ok(0);
                 }
                 gradle.unchanged(&args, &Env::new())
             }
-            other => unreachable!("{other:?} is handled earlier"),
+            // `cli::parse` turns the rest into something to run.
+            _ => Err(Error::new("this command cannot be used here")
+                .help("`gradly --help` shows how each one is written")),
         }
     }
 
@@ -357,7 +364,7 @@ impl App {
         }
         let args = ["-q", "--console=plain", &task].map(String::from);
         if global.dry_run {
-            println!("{}", gradle.describe(&args, &Env::new()));
+            outln!("{}", gradle.describe(&args, &Env::new()));
             return Ok(0);
         }
         gradle.unchanged(&args, &Env::new())
@@ -389,6 +396,14 @@ impl App {
     }
 }
 
+fn install_call(app: &AndroidApp, env: Env) -> plan::Call {
+    let tasks = [std::slice::from_ref(&app.install), &app.extra].concat();
+    plan::Call {
+        env,
+        ..plan::Call::new(plan::Goal::Build, tasks)
+    }
+}
+
 fn check_watch(actions: &[Action]) -> Result<()> {
     match actions {
         [Action::Gradle(_)] => Ok(()),
@@ -409,19 +424,20 @@ fn list_parts(parts: &Parts) {
         .map(String::len)
         .max()
         .unwrap_or(0);
+    let usual = plan::default_run(parts).map(|part| &part.path);
     for (part, label) in all.iter().zip(&labels) {
         let mut about = part.kind().describe().to_owned();
         let path = slashes(&part.path);
         if !path.is_empty() && path != *label {
             about += &format!(" {DIM}({path}){DIM:#}");
         }
-        if parts.config.defaults.run.as_deref() == Some(label) {
+        if usual == Some(&part.path) {
             about += &format!(" {DIM}(`gradly run` starts it){DIM:#}");
         }
-        anstream::println!("{GOOD}{label:width$}{GOOD:#}  {about}");
+        outln!("{GOOD}{label:width$}{GOOD:#}  {about}");
     }
     if !commands.is_empty() {
-        anstream::println!("\n{BOLD}Commands in gradly.toml{BOLD:#}");
+        outln!("\n{BOLD}Commands in gradly.toml{BOLD:#}");
         for (name, command) in commands {
             let about = match command {
                 config::Command {
@@ -435,7 +451,7 @@ fn list_parts(parts: &Parts) {
                     list.map(|l| l.join(", ")).unwrap_or_default()
                 }
             };
-            anstream::println!("{BUSY}{name:width$}{BUSY:#}  {}", about.trim_end());
+            outln!("{BUSY}{name:width$}{BUSY:#}  {}", about.trim_end());
         }
     }
 }
