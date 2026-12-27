@@ -143,6 +143,10 @@ built-in commands, then among Gradle's tasks.
 - **A build inside another**, such as `build-logic`, uses the gradlew of the outer one.
 - gradly is tested on Linux with Gradle 9. macOS and Windows should work, but nobody has tried.
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/).
+
 ## License
 
 MIT or Apache-2.0, as you prefer.
